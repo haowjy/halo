@@ -32,7 +32,7 @@ from halo.environments.episodes.episode_keys import OUTPUT_BUDGET_EXHAUSTED_KEY,
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.rollout_config import VALID_REASONING_EFFORTS
-from halo.environments.rollouts.engine_wire import generation_control_fields
+from halo.environments.rollouts.engine_wire import build_payload, generation_control_fields
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry
 from tests.common.fake_chat_client import chat_reply
 
@@ -135,8 +135,8 @@ async def _drive_actor(env_cls, context, config, generations=None, env_kwargs=No
     actor.__init__(actor_id=0, env_type=(env_cls, env_kwargs or {}), env_config={})
     seen = []
 
-    async def fake_generate(client, url, messages, cfg, reasoning_effort=None):
-        payload = actor._build_payload(messages, cfg, reasoning_effort)
+    async def fake_generate(client, url, messages, cfg, reasoning_effort=None, tools=None):
+        payload = build_payload(messages, cfg, reasoning_effort, tools)
         seen.append((cfg, reasoning_effort, payload))
         return generations[len(seen) - 1] if generations else _actor_text_turn()
 

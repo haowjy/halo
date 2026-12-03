@@ -1,0 +1,62 @@
+# Serve the same checkpoint and chat template on a separate vLLM rollout server.
+model_name_or_path: google/gemma-4-26B-A4B-it
+chat_template: jinja-templates/gemma4/gemma4-reasoning-effort.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+environment_type: writing_assistant
+max_turns: 32
+environment_kwargs:
+  max_length_cutoff_recoveries: 2
+  # counterpart_url: http://localhost:8100/v1
+  # counterpart_model: <served model>
+
+rewards:
+  - source: environment
+  # - source: judge
+  #   name: writing
+  #   weight: 1.0
+  #   view: full
+  #   base_url: http://localhost:8200/v1
+  #   model: <served model>
+  #   reasoning_effort: null
+  #   requirements:
+  #     - name: world_coherence
+  #       description: "Carry established facts and requested changes through. Each character acts only on what they could know."
+  #     - name: character_voice_consistency
+  #       description: "Keep each character recognisable across their dialogue and prose."
+  #     - name: thinking_about_prose
+  #       description: "Where reasoning was recorded, trace a writing decision from that reasoning to the prose."
+
+dataset:
+  - /tmp/writing-assistant-train.jsonl
+context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split]
+
+rollout_backend: vllm
+rollout_server_url: http://localhost:8000
+rollout_max_tokens: 4096
+train_on_sampled_tokens: true
+rollout_actor_budget: 16
+
+num_generations: 4
+beta: 0.0
+scale_rewards: batch
+use_chunked_grpo_logprobs: true
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 1
+learning_rate: 5.0e-6
+num_train_epochs: 1
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+eval_strategy: "no"
+output_dir: /tmp/writing-assistant-grpo
+save_total_limit: 2
+logging_steps: 1
+report_to: none

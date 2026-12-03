@@ -179,6 +179,10 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         """Passed to the rollout engine as ``tools=``; overridden by the tool-use envs."""
         return None
 
+    def observation_tools(self, trajectory: Trajectory) -> list[dict[str, Any]] | None:
+        """The tools for this episode's next request, defaulting to the environment-wide schema."""
+        return self.get_tools_schema()
+
     @final
     async def discover_tools_schema(self) -> list[dict[str, Any]]:
         """On an unused environment, return a nonempty snapshot of its dynamic tools and release discovery resources."""

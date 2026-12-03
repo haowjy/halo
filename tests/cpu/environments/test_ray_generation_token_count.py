@@ -38,7 +38,6 @@ def _actor():
     cls = EnvironmentActor.__ray_metadata__.modified_class
     actor = cls.__new__(cls)
     actor.__init__(actor_id=0, env_type="native_math", env_config={"max_turns": 3})
-    actor._tools_schema = None
     return actor
 
 

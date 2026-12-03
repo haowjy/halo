@@ -1,0 +1,58 @@
+# Writing Assistant on Halo
+
+Run from the Halo checkout inside the Halo image, with a checkout of
+`writing-assistant` mounted in the image. Install it into the image's Python
+environment for this run, not into Halo's dependency files. Ray workers must
+be able to import both checkouts. Use a disposable image: installing Bench v0
+upgrades the image's MCP and OpenAI SDKs beyond Halo's core pins. The recipe's
+CPU tests use this setup; it has not been validated for a GPU rerun.
+
+```bash
+uv pip install --system -e "$WA_CHECKOUT"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+pytest -m cpu tests/cpu/environments/test_writing_assistant_env.py
+python -m recipes.writing_assistant.dataset --world alder-quay --out /tmp/alder-quay-halo.jsonl
+```
+
+Set `WA_LIBRARY` or pass `--library` if the library is mounted somewhere other
+than `/cold/writing-assistant/library`. The exporter uses situation starts, not
+rollouts, and refuses `local_dev` worlds and paths. Keep exports outside the
+checkout. The task, files, revisions and ACL columns contain JSON strings:
+this keeps Arrow from adding null keys for actors or paths from other rows.
+
+Evaluate on the `dev` world Alder Quay. Use the model's tool and reasoning
+parsers. A local endpoint without authentication can take a dummy
+`--api_key`.
+
+```bash
+python -m recipes.writing_assistant.eval --env_type writing_assistant \
+  --dataset /tmp/alder-quay-halo.jsonl --base_url http://localhost:8000/v1 \
+  --model google/gemma-4-26B-A4B-it --api_key unused --group_by kind --id_field situation_id \
+  --context_fields task files file_revs file_acl kind world situation_id split
+```
+
+Export a `train` world to `/tmp/writing-assistant-train.jsonl` or point the
+recipe at your train export. The training wrapper rejects every non-train row,
+including Alder Quay. The default config trains Gemma 4 26B A4B attention
+adapters. To try another Gemma 4 checkpoint, override `model_name_or_path`.
+Serve the same checkpoint on the rollout GPUs with the pinned Halo
+vLLM image, `--enable-auto-tool-choice --tool-call-parser gemma4
+--reasoning-parser gemma4 --return-tokens-as-token-ids`, NCCL weight transfer,
+and the template in `grpo-gemma4.yaml`. For the pinned SGLang image, set
+`rollout_backend: sglang` and use its Gemma 4 tools and reasoning parsers.
+The engine must return sampled prompt IDs: actor histories and tool lists
+differ within the same episode.
+
+```bash
+torchrun --nproc_per_node=4 --module recipes.writing_assistant.train \
+  recipes/writing_assistant/grpo-gemma4.yaml
+```
+
+By default the recipe pays for completing the task and charges repeated tool
+errors or rewrites that leave a file unchanged. Uncomment the single `judge`
+term to score all three writing criteria in one request on each eligible
+episode and log each under `judge/writing/<criterion>`. The request contains the transcript, reasoning, character briefs,
+file changes, KB files, and visibility boundaries; use a trusted endpoint.
+Scripted counterparts come from the situation. For other cast names, supply
+`counterpart_url` and `counterpart_model` (and, if needed, the name of the
+key variable in `counterpart_api_key_env`).

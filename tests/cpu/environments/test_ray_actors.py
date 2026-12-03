@@ -20,6 +20,7 @@ from halo.environments.protocols.native_tool_use import AsyncNativeToolUseEnviro
 from halo.environments.registry import build_environment, register_environment
 from halo.environments.rollout_config import RolloutConfig
 from halo.environments.rollouts import ray_actors
+from halo.environments.rollouts.engine_wire import build_payload
 from halo.environments.rollouts.episode_loop import RolloutResult, TurnGeneration, step_context_from_generation
 from halo.environments.rollouts.ray_actors import (
     EnvironmentActor,
@@ -504,10 +505,12 @@ def _make_actor(env_type="native_math", env_config=None):
 
 
 def test_build_payload_sends_only_supported_params_and_env_tools():
-    actor = _make_actor("native_math")  # native_math exposes OpenAI-format tools
-    payload = actor._build_payload(
+    env = build_environment("native_math", {})
+    payload = build_payload(
         [{"role": "user", "content": "2+2?"}],
         RolloutConfig(temperature=0.9, top_p=0.8, max_tokens=512),
+        None,
+        env.observation_tools(Trajectory()),
     )
 
     assert payload["messages"][0]["content"] == "2+2?"
@@ -522,9 +525,13 @@ def test_build_payload_sends_only_supported_params_and_env_tools():
 
 def test_build_payload_gates_model_and_omits_empty_tools():
     """model is added iff model_name is set; tools key is dropped when the env exposes none."""
-    actor = _make_actor("native_math")
-    actor._tools_schema = None  # prime the cache to the no-tools branch (skips env construction)
-    payload = actor._build_payload([{"role": "user", "content": "hi"}], RolloutConfig(model_name="Qwen/Qwen3-4B"))
+    env = build_environment("react_math", {})
+    payload = build_payload(
+        [{"role": "user", "content": "hi"}],
+        RolloutConfig(model_name="Qwen/Qwen3-4B"),
+        None,
+        env.observation_tools(Trajectory()),
+    )
 
     assert payload["model"] == "Qwen/Qwen3-4B"
     assert "tools" not in payload
@@ -532,24 +539,11 @@ def test_build_payload_gates_model_and_omits_empty_tools():
 
 def test_build_payload_carries_the_chat_template_kwargs_only_when_set():
     """The run's template variables ride nested; the effort level never does (it travels top-level)."""
-    actor = _make_actor("native_math")
-    actor._tools_schema = None
     messages = [{"role": "user", "content": "hi"}]
-    carried = actor._build_payload(messages, RolloutConfig(chat_template_kwargs={"preserve_thinking": True}), "low")
+    carried = build_payload(messages, RolloutConfig(chat_template_kwargs={"preserve_thinking": True}), "low", None)
     assert carried["chat_template_kwargs"] == {"preserve_thinking": True}
     assert carried["reasoning_effort"] == "low"
-    assert "chat_template_kwargs" not in actor._build_payload(messages, RolloutConfig(), "low")
-
-
-def test_build_payload_sends_no_tools_for_a_react_env():
-    """ReAct parses its action out of the text; a server's tool-call parser would strip it out of ``content`` and
-    burn the turn."""
-    react_payload = _make_actor("react_math")._build_payload([{"role": "user", "content": "2+2?"}], RolloutConfig())
-    native_payload = _make_actor("native_math")._build_payload([{"role": "user", "content": "2+2?"}], RolloutConfig())
-
-    assert "tools" not in react_payload
-    # Positive control: the native protocol still advertises its schema through the same code path.
-    assert native_payload["tools"]
+    assert "chat_template_kwargs" not in build_payload(messages, RolloutConfig(), "low", None)
 
 
 # The fields a rollout is allowed to carry home. Every one is pickled through the Ray object store and
@@ -877,7 +871,7 @@ async def test_the_actor_keeps_a_cut_call_on_its_turn_without_running_or_resendi
     actor._http_client = None
     sent: list[list[dict]] = []
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         sent.append(messages)
         if len(sent) == 1:
             return TurnGeneration("Computing", [_PARTIAL_CALL], "", 4300, finish_reason=FINISH_REASON_LENGTH)
@@ -914,7 +908,7 @@ async def test_actor_releases_session_when_episode_errors():
 
     calls = {"n": 0}
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         calls["n"] += 1
         if calls["n"] == 1:  # turn 1: write a file -> creates the episode's session
             tc = [{"id": "c1", "function": {"name": "write_file", "arguments": '{"path": "f.txt", "content": "x"}'}}]
@@ -963,7 +957,7 @@ async def test_actor_drives_async_env_via_step_async():
 
     calls = {"n": 0}
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         calls["n"] += 1
         if calls["n"] == 1:  # turn 1: call the async tool
             return TurnGeneration("", [{"id": "c1", "function": {"name": "aecho", "arguments": '{"x": "hi"}'}}], "", 1)
@@ -993,7 +987,7 @@ async def test_each_assistant_turn_records_the_runs_cap_and_the_reasoning_it_sam
     reasoning = [[1] * 30 + [end, 2], [1] * 60 + [end], [1] * 5 + [end]]
     sampled = [350, 350, 6]
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         i = len(caps_sent)
         caps_sent.append((config.max_tokens, config.max_thinking_tokens))
         if i < 2:
@@ -1041,7 +1035,7 @@ async def test_actor_grades_concurrent_codecontests_episodes_in_isolation():
 
     actor._http_client = None
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         # Yield so both episodes are in-flight before either submits (real concurrent interleaving),
         # then submit the program for whichever problem this episode's prompt names.
         await asyncio.sleep(0)
@@ -1094,7 +1088,7 @@ async def test_slow_sync_step_does_not_block_concurrent_episodes():
 
     actor._http_client = None
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         return TurnGeneration("final answer", [], "", 1)  # no tool call -> done after one step
 
     actor._generate = _fake_generate
@@ -1142,7 +1136,7 @@ async def test_sync_step_offload_preserves_cross_turn_contextvars():
 
     calls = {"A": 0, "B": 0}
 
-    async def _fake_generate(client, url, messages, config, reasoning_effort=None):
+    async def _fake_generate(client, url, messages, config, reasoning_effort=None, tools=None):
         await asyncio.sleep(0)  # interleave the two episodes
         text = " ".join(m.get("content") or "" for m in messages)
         key = "A" if "task A" in text else "B"

@@ -224,17 +224,15 @@ async def _chat_turn(
 
 async def _request_turn(
     client: AsyncOpenAI,
-    env: EnvironmentBase,
     extra_body: dict[str, Any],
     messages: list[dict[str, Any]],
     rollout: RolloutConfig,
     effort: EpisodeEffort,
+    tools: list[dict[str, Any]] | None,
 ) -> TurnGeneration:
-    """The tools are read per turn, after the reset: an MCP environment learns its tools only when the first reset
-    connects to the server."""
     try:
         return await generate_turn(
-            partial(_chat_turn, client, messages, env.get_tools_schema() or None, rollout, effort, extra_body),
+            partial(_chat_turn, client, messages, tools or None, rollout, effort, extra_body),
             rollout,
             retry_on=(APIStatusError,),
             giveup=_is_terminal_for_eval,
@@ -264,7 +262,7 @@ async def run_episode(
         prompt,
         context,
         effort,
-        partial(_request_turn, client, env, extra_body),
+        partial(_request_turn, client, extra_body),
         rollout,
         log_prefix="eval episode",
         keep_lost=lambda exc: True,

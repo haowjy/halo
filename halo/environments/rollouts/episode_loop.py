@@ -282,7 +282,10 @@ async def play_episode(
     prompt: str | list[dict[str, Any]],
     context: dict[str, Any] | None,
     effort: EpisodeEffort,
-    request_turn: Callable[[list[dict[str, Any]], RolloutConfig, EpisodeEffort], Awaitable[TurnGeneration]],
+    request_turn: Callable[
+        [list[dict[str, Any]], RolloutConfig, EpisodeEffort, list[dict[str, Any]] | None],
+        Awaitable[TurnGeneration],
+    ],
     rollout: RolloutConfig,
     *,
     log_prefix: str,
@@ -304,7 +307,9 @@ async def play_episode(
             if step.done or caps is None:
                 break
             try:
-                gen = await request_turn(step.observation, replace(rollout, **caps), effort)
+                gen = await request_turn(
+                    step.observation, replace(rollout, **caps), effort, env.observation_tools(step.trajectory)
+                )
             except Exception as exc:
                 if not keep_lost(exc):
                     raise

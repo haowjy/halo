@@ -45,6 +45,10 @@ Rules that bite:
 - An environment that needs more of a `rollout_thinking: false` run than the base checks extends `reject_settings_without_thinking` ([Thinking off](../reasoning.md#thinking-off)).
 - For I/O-bound steps, subclass `AsyncEnvironmentBase` and override `_reset_single_async` / `_step_single_async`; free per-episode resources in `_release_episode`, which `cleanup` calls after every episode, error and timeout paths included.
 - Extend `verify_backend` to probe your own backend, and call `super()`, so a bad URL fails the launch instead of every episode.
+- For tools known only after reset, declare `TOOLS_ARRIVE_ON_RESET = True` and implement the startup schema probe
+  `_discover_tools_schema`. Override `observation_tools(trajectory)` if the schema varies between episodes or turns;
+  generation and scoring read it from the trajectory. Variable schemas need sampled prompt IDs from the engine:
+  the trainer's prompt re-render fallback uses the startup schema.
 
 ## Register it
 

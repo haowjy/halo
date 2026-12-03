@@ -235,10 +235,6 @@ class EnvironmentActor:
     def _env(self) -> EnvironmentBase:
         return build_environment(self.env_type, self.env_config)
 
-    @cached_property
-    def _tools_schema(self) -> list[dict] | None:
-        return self._env.get_tools_schema()
-
     async def build_scorers(self) -> None:
         """Build the environment and its reward scorers, so a scorer this node cannot build (a ``whitecircle`` term
         without its key) fails the pool's start instead of every settlement on this actor."""
@@ -339,10 +335,11 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         effort: EpisodeEffort,
+        tools: list[dict[str, Any]] | None,
     ) -> TurnGeneration:
         """A genuine client 4xx or a shutdown error is terminal; any other transport or engine fault retries."""
         return await generate_turn(
-            partial(self._generate, client, server_url, messages, config, effort.level),
+            partial(self._generate, client, server_url, messages, config, effort.level, tools),
             config,
             retry_on=(TimeoutError, aiohttp.ClientError, RuntimeError),
             giveup=_should_giveup,
@@ -357,11 +354,12 @@ class EnvironmentActor:
         messages: list[dict[str, str]],
         config: RolloutConfig,
         reasoning_effort: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> TurnGeneration:
         """One chat-completions request, and a ``/detokenize`` for a call cut at the cap, each under
         ``config.request_timeout`` of engine-serving time. Raw aiohttp, since the server URL is chosen per call."""
         url = _http_url(server_url.rstrip("/"))
-        payload = self._build_payload(messages, config, reasoning_effort)
+        payload = build_payload(messages, config, reasoning_effort, tools)
 
         async def _exchange() -> dict:
             async with client.post(f"{url}/v1/chat/completions", json=payload) as resp:
@@ -384,14 +382,6 @@ class EnvironmentActor:
             ),
             f"Actor {self.actor_id}",
         )
-
-    def _build_payload(
-        self,
-        messages: list[dict],
-        config: RolloutConfig,
-        reasoning_effort: str | None = None,
-    ) -> dict[str, Any]:
-        return build_payload(messages, config, reasoning_effort, self._tools_schema)
 
     async def shutdown(self):
         """Idempotent; called by RolloutManager.shutdown."""
