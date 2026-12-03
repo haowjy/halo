@@ -214,7 +214,7 @@ def ray_init_kwargs(**overrides) -> dict:
 @ray.remote(max_restarts=-1)
 class EnvironmentActor:
     """Plays episodes against a rollout server. The pool's start builds its env and reward scorers (a restarted
-    actor builds them on first use); its HTTP session and tool schema are built on first use."""
+    actor builds them on first use); its HTTP session is built on first use, and each turn's tools come from the env."""
 
     def __init__(
         self,

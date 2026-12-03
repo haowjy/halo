@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,8 @@ pytest.importorskip("writing_assistant", reason="install writing-assistant to te
 
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
-from writing_assistant.run import situate
+from writing_assistant.episode.store import Task
+from writing_assistant.suites.situations import Situations
 
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
@@ -31,31 +33,33 @@ def world(tmp_path: Path) -> Library:
     root.write_file("world", "kb/private.md", "The boat was empty.")
     root.state["file_acl"] = {"kb/private.md": []}
     library.create(root)
-    with library.writing("quay") as store:
-        situate(
-            store,
-            None,
-            "situations",
-            "advance_scene",
-            {
-                "request": "Draft the arrival.",
-                "opening": "author",
-                "max_turns": 8,
-                "actors": {
-                    "author": {"cast": "scripted"},
-                    "writer": {"cast": "subject", "brief": "Writer brief", "heard_by": ["editor"]},
-                    "editor": {
-                        "cast": "subject",
-                        "brief": "Editor brief",
-                        "reads": ["kb/private.md"],
-                        "tools": ["read", "edit", "say_to"],
-                    },
+    # What `wa-bench situate` stores, built from the core install alone.
+    task = Task(
+        "quay/arrival",
+        "situations",
+        "advance_scene",
+        "train",
+        payload={
+            "request": "Draft the arrival.",
+            "opening": "author",
+            "max_turns": 8,
+            "actors": {
+                "author": {"cast": "scripted"},
+                "writer": {"cast": "subject", "brief": "Writer brief", "heard_by": ["editor"]},
+                "editor": {
+                    "cast": "subject",
+                    "brief": "Editor brief",
+                    "reads": ["kb/private.md"],
+                    "tools": ["read", "edit", "say_to"],
                 },
-                "script": [{"say": "That is enough; finish.", "to": ["writer"]}],
             },
-            "quay",
-            name="quay/arrival",
-        )
+            "script": [{"say": "That is enough; finish.", "to": ["writer"]}],
+        },
+    )
+    with library.writing("quay") as store:
+        (start,) = Situations().setup(task, None, at=store.load("quay"))
+        start.state["task"] = asdict(task)
+        store.add_starts(start)
     return library
 
 

@@ -3,12 +3,14 @@
 Run from the Halo checkout inside the Halo image, with a checkout of
 `writing-assistant` mounted in the image. Install it into the image's Python
 environment for this run, not into Halo's dependency files. Ray workers must
-be able to import both checkouts. Use a disposable image: installing Bench v0
-upgrades the image's MCP and OpenAI SDKs beyond Halo's core pins. The recipe's
-CPU tests use this setup; it has not been validated for a GPU rerun.
+be able to import both checkouts. Install the core package without extras: it
+needs only `pydantic` and `regex`, leaves the image's MCP and OpenAI SDKs at
+Halo's pins, and `uv pip check` stays clean. The recipe's CPU tests use this
+setup; it has not been validated for a GPU rerun.
 
 ```bash
-uv pip install --system -e "$WA_CHECKOUT"
+uv pip install --system --no-build-isolation -e "$WA_CHECKOUT"
+uv pip check
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 pytest -m cpu tests/cpu/environments/test_writing_assistant_env.py
 python -m recipes.writing_assistant.dataset --world alder-quay --out /tmp/alder-quay-halo.jsonl
@@ -55,4 +57,7 @@ episode and log each under `judge/writing/<criterion>`. The request contains the
 file changes, KB files, and visibility boundaries; use a trusted endpoint.
 Scripted counterparts come from the situation. For other cast names, supply
 `counterpart_url` and `counterpart_model` (and, if needed, the name of the
-key variable in `counterpart_api_key_env`).
+key variable in `counterpart_api_key_env`). A live counterpart runs on
+writing-assistant's PydanticAI harness, so it needs the `bench` extra
+(`-e "$WA_CHECKOUT[bench]"`), which upgrades the image's MCP and OpenAI SDKs
+beyond Halo's pins: use a disposable image for that.

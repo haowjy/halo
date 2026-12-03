@@ -1,20 +1,18 @@
 """Drive a writing-assistant situation through Halo's native rollout protocol."""
 
 import asyncio
+import contextlib
 import json
 import os
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fastmcp import Client, FastMCP
 from writing_assistant.episode import CallRecord, Episode
 from writing_assistant.episode.store import Task, assert_train_split
-from writing_assistant.episode.tools import WORKSPACE_TOOLS, tool_server
-from writing_assistant.harness import Harness
-from writing_assistant.llm.client import LLMClient
+from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
 from writing_assistant.suites import SUBJECT, converse
 from writing_assistant.suites.situations import Situations
 
@@ -28,6 +26,9 @@ from halo.inference.openai_client import build_openai_client
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from recipes.writing_assistant.dataset import JSON_FIELDS, reject_private
+
+if TYPE_CHECKING:
+    from writing_assistant.llm.client import LLMClient
 
 _STATE = "writing_assistant_state"
 _OUTCOMES = "writing_assistant_outcomes"
@@ -45,28 +46,15 @@ class _Delivery(Message):
 class _Situation:
     episode: Episode
     actor: str = ""
-    server: FastMCP | None = None
-    tools: list[dict[str, Any]] = field(default_factory=list)
+    tools: Tools | None = None
+    schemas: list[dict[str, Any]] = field(default_factory=list)
     current_event: int = 0
     stalls: int = 0
 
 
-async def _tool_schema(server: FastMCP) -> list[dict[str, Any]]:
-    async with Client(server) as client:
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description or "",
-                    "parameters": tool.input_schema,
-                },
-            }
-            for tool in await client.list_tools()
-        ]
+def _counterpart_client(url: str, model: str, key_env: str | None) -> "LLMClient":
+    from writing_assistant.llm.client import LLMClient  # noqa: PLC0415 - needs writing-assistant[bench]
 
-
-def _counterpart_client(url: str, model: str, key_env: str | None) -> LLMClient:
     # The harness takes its endpoints from TOML; no credentials are written to the file.
     with TemporaryDirectory() as scratch:
         path = Path(scratch) / "models.toml"
@@ -118,9 +106,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if counterpart_url and counterpart_model
             else None
         )
-        self._counterpart = (
-            Harness(self._counterpart_client, _SCENE.tools) if self._counterpart_client is not None else None
-        )
+        self._counterpart = None
+        if self._counterpart_client is not None:
+            from writing_assistant.harness import Harness  # noqa: PLC0415 - needs writing-assistant[bench]
+
+            self._counterpart = Harness(self._counterpart_client, _SCENE.tools)
         self._require_train_split = require_train_split
 
     def verify_backend(self) -> None:
@@ -144,7 +134,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         super().close()
 
     def observation_tools(self, trajectory: Trajectory) -> list[dict[str, Any]]:
-        return trajectory.info[_STATE].tools
+        return trajectory.info[_STATE].schemas
 
     def observation_view(self, messages: Sequence[Message]) -> list[Message]:
         delivery = next((m for m in reversed(messages) if isinstance(m, _Delivery)), None)
@@ -173,7 +163,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     async def _discover_tools_schema(self) -> list[dict[str, Any]]:
         episode = Episode("tool-discovery", "tool-discovery", "situations", "dev")
         episode.actor_tools["subject"] = [*WORKSPACE_TOOLS, *converse.SCENE_TOOLS]
-        return await _tool_schema(tool_server(episode, "subject", _SCENE.tools))
+        return Tools(episode, "subject", _SCENE.tools).schemas()
 
     async def _reset_single_async(self, prompt, context=None):
         context = context or {}
@@ -244,7 +234,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 response=action,
                 reasoning=message.thinking or "",
                 finish_reason=context.get("finish_reason") or "",
-                tools_advertised=[tool["function"]["name"] for tool in state.tools],
+                tools_advertised=[tool["function"]["name"] for tool in state.schemas],
             )
         )
         if calls:
@@ -274,8 +264,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             episode.deliver(actor, text)
             if episode.actors[actor] == SUBJECT:
                 state.actor = actor
-                state.server = tool_server(episode, actor, _SCENE.tools)
-                state.tools = await _tool_schema(state.server)
+                state.tools = Tools(episode, actor, _SCENE.tools)
+                state.schemas = state.tools.schemas()
                 state.current_event = len(episode.events)
                 return _Delivery(role="user", content=text, actor=actor, brief=episode.state["system_prompts"][actor])
             session = self._counterpart.open(episode, actor, _COUNTERPART)
@@ -285,52 +275,30 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     async def _execute_tools(self, trajectory: Trajectory, state: _Situation, message: Message) -> float:
         episode = state.episode
-        available = set(episode.actor_tools[state.actor])
         refused: list[str] = []
         reward = 0.0
-        async with Client(state.server) as client:
-            for call in message.tool_calls:
-                call_id, function = call["id"], call["function"]
-                name, raw = function["name"], function.get("arguments", {})
-                try:
-                    arguments = json.loads(raw) if isinstance(raw, str) else raw
-                    if not isinstance(arguments, dict):
-                        raise ValueError("arguments must be an object")
-                except ValueError:
-                    arguments = None
-                error = (
-                    f"tool {name!r} is not available"
-                    if name not in available
-                    else "arguments must be a JSON object"
-                    if arguments is None
-                    else None
+        for call in message.tool_calls:
+            call_id, function = call["id"], call["function"]
+            name, arguments = function["name"], function.get("arguments", {})
+            # Unparseable text stays a string, which Tools refuses and logs as sent.
+            with contextlib.suppress(ValueError):
+                arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+            episode.calls[-1].tool_calls.append(
+                {"id": call_id, "name": name, "arguments": arguments if isinstance(arguments, dict) else {}}
+            )
+            start = len(episode.events)
+            try:
+                result = state.tools.call(name, arguments)
+            except ToolRefused as exc:
+                refused.append(call_id)
+                result = {"ok": False, "error": str(exc)}
+            content = self._truncate_observation(json.dumps(result, ensure_ascii=False))
+            trajectory.add_message(Message.tool(content, call_id, name))
+            reward += self._book_tool_call(trajectory, name, result["ok"])
+            if name in ("edit", "write"):
+                state.stalls += sum(
+                    e.data["before"] == e.data["after"] for e in episode.events[start:] if e.kind == "file_write"
                 )
-                episode.calls[-1].tool_calls.append({"id": call_id, "name": name, "arguments": arguments or {}})
-                start = len(episode.events)
-                if error is not None:
-                    result = {"ok": False, "error": error}
-                    episode.log(
-                        state.actor, "tool", {"name": name, "args": raw, "result": result}, {state.actor: "full"}
-                    )
-                    refused.append(call_id)
-                else:
-                    output = await client.call_tool_mcp(name, arguments)
-                    result = output.structured_content
-                    if output.is_error:
-                        refused.append(call_id)
-                        result = {
-                            "ok": False,
-                            "error": "\n".join(block.text for block in output.content if block.type == "text"),
-                        }
-                if result is None:
-                    raise RuntimeError(f"writing-assistant tool {name!r} did not return its result object")
-                content = self._truncate_observation(json.dumps(result, ensure_ascii=False))
-                trajectory.add_message(Message.tool(content, call_id, name))
-                reward += self._book_tool_call(trajectory, name, result["ok"])
-                if name in ("edit", "write"):
-                    state.stalls += sum(
-                        e.data["before"] == e.data["after"] for e in episode.events[start:] if e.kind == "file_write"
-                    )
         message.refused_call_ids = tuple(refused)
         message.calls_rejected = len(refused) == len(message.tool_calls)
         return reward

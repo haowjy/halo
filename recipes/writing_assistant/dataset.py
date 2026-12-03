@@ -24,6 +24,7 @@ def reject_private(split: str, paths: set[str]) -> None:
 def export_world(library: Library, world: str, out: Path, kinds: set[str] | None = None) -> int:
     """Write one row per selected situation start, never rollouts or scores."""
     count = 0
+    out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as scratch:
         pending = Path(scratch) / out.name
         with pending.open("w", encoding="utf-8") as stream, library.open(world) as store, store.reading():
