@@ -196,10 +196,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             task.split,
             files=row["files"],
             file_revs=row["file_revs"],
-            state={"file_acl": row["file_acl"]},
         )
         (episode,) = _SCENE.setup(task, None, at=position)
-        episode.state["task"] = asdict(task)
+        # The exported start already has its checkpoint's actor grants.
+        episode.state.update(task=asdict(task), file_acl=row["file_acl"])
         if self._counterpart is None and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
             raise ValueError(f"{episode.ep_id}: live counterparts need counterpart_url and counterpart_model")
         state = _Situation(episode)

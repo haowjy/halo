@@ -18,8 +18,6 @@ from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world
 from recipes.writing_assistant.env import register_writing_assistant
 
-pytestmark = pytest.mark.cpu
-
 
 def _tool(name, call_id, **args):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
