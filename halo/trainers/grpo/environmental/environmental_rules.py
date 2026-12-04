@@ -324,9 +324,8 @@ def reject_unsupported_score_centering(async_config) -> None:
     reasons = []
     if async_config.rollout_backend != SGLANG_BACKEND:
         reasons.append(
-            f"rollout_backend: {async_config.rollout_backend!r} (vLLM returns each candidate as one JSON object "
-            "through a single API-server process, which throttles rollout throughput as K grows; serve the rollouts "
-            "with SGLang)"
+            f"rollout_backend: {async_config.rollout_backend!r} (only SGLang returns the flat candidate arrays "
+            "score centering reads)"
         )
     if not async_config.train_on_sampled_tokens:
         reasons.append("train_on_sampled_tokens: false (the candidates align with the sampled token ids)")

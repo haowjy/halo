@@ -30,7 +30,8 @@ from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArgu
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
-    SGLANG_BACKEND,
+    TRANSFORMERS_BACKEND,
+    VLLM_BACKEND,
     RolloutBackend,
     RolloutConfig,
 )
@@ -266,13 +267,14 @@ class AsyncRolloutConfig(
         metadata={
             "help": "Inference engine serving rollouts and receiving the weight updates. 'sglang' refuses "
             "rollout_max_thinking_tokens and must be served from the NCCL-aligned Dockerfile.sglang image with "
-            "NCCL_CUMEM_ENABLE=1. "
+            "NCCL_CUMEM_ENABLE=1. 'transformers' serves Inkling-2-Mini attention LoRA with rollout_adapter_sync "
+            "and a shared rollout_adapter_dir; it does not push base weights. "
             "See agent-docs/training-methods/async-grpo/setup.md#rollout-backend."
         },
     )
     rollout_server_url: str = field(
         default=DEFAULT_LOCAL_SERVER_URL,
-        metadata={"help": "Primary rollout-server URL (vLLM or SGLang) for weight sync and generation."},
+        metadata={"help": "Primary rollout-server URL for weight sync and generation."},
     )
     rollout_connection_timeout: float = field(
         default=120.0, metadata={"help": "Timeout in seconds to wait for the rollout server."}
@@ -289,7 +291,7 @@ class AsyncRolloutConfig(
     rollout_group_port: int = field(
         default=51216,
         metadata={
-            "help": "Trainer-side port of the NCCL weight-sync group, on either rollout backend; 0 takes a "
+            "help": "Trainer-side port of the NCCL weight-sync group when pushing weights; 0 takes a "
             "kernel-assigned port. With several servers it is the base: a rollout_server_configs entry without its "
             "own group_port binds rollout_group_port + index, or a kernel-assigned port of its own when this is 0. "
             "See agent-docs/training-methods/async-grpo/setup.md#weight-synchronization."
@@ -315,7 +317,8 @@ class AsyncRolloutConfig(
             "name that new episodes select. A family whose base no push carries (Inkling 2) is never pushed: its "
             "servers keep the base they launched with. SGLang launched with --enable-lora, and vLLM for Inkling 2 "
             "with rollout_adapter_dir and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True; attention and dense-MLP "
-            "projections, plus Inkling 2's routed experts on vLLM. A model it cannot serve is refused at "
+            "projections, plus Inkling 2's routed experts on vLLM. Transformers serves Inkling-2-Mini attention "
+            "LoRA by directory only. A model it cannot serve is refused at "
             "startup with the reason. See agent-docs/infrastructure/rollout-servers.md#adapter-sync."
         },
     )
@@ -325,7 +328,7 @@ class AsyncRolloutConfig(
             "help": "Under rollout_adapter_sync: an absolute directory the trainer and every rollout server mount at "
             "the same path. Each adapter version is published there and loaded by path instead of sent in a request "
             "body. It belongs to one run at a time, since a run's first sync removes every halo-adapter-* directory "
-            "there. vLLM requires it."
+            "there. vLLM and Transformers require it."
         },
     )
     sync_weights_every_n_steps: int = field(
@@ -586,6 +589,11 @@ class AsyncRolloutConfig(
                 "rollout_chat_template_kwargs must not carry 'reasoning_effort': the level is per episode and "
                 "travels as the request's top-level field."
             )
+        if self.rollout_backend == TRANSFORMERS_BACKEND and not self.rollout_adapter_sync:
+            raise ValueError(
+                "rollout_backend='transformers' requires rollout_adapter_sync: true and a shared rollout_adapter_dir; "
+                "it does not support full-weight NCCL push."
+            )
         if self.rollout_adapter_dir is not None and (
             not self.rollout_adapter_sync or not os.path.isabs(self.rollout_adapter_dir)
         ):
@@ -611,12 +619,10 @@ class AsyncRolloutConfig(
                 "weight is ever quantized and the server would hold a different policy than the trainer. Set one of "
                 "them back to its default."
             )
-        # SGLang drops the field silently. The level still steers through the template; this only caps.
-        if self.rollout_backend == SGLANG_BACKEND and self.rollout_max_thinking_tokens is not None:
+        if self.rollout_backend != VLLM_BACKEND and self.rollout_max_thinking_tokens is not None:
             raise ValueError(
-                "rollout_max_thinking_tokens is not supported with rollout_backend='sglang': the "
-                "thinking_token_budget request field is vLLM-only and SGLang would silently ignore it, "
-                "leaving reasoning uncapped. Steer with the environment's reasoning_effort instead."
+                f"rollout_max_thinking_tokens is not supported with rollout_backend={self.rollout_backend!r}: "
+                "only vLLM enforces thinking_token_budget. Steer with the environment's reasoning_effort instead."
             )
 
     def _validate_rollout_servers(self, owner: str) -> None:

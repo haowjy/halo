@@ -13,7 +13,7 @@ from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES
 from halo.models.moe.family_specs import find_moe_family_spec, find_moe_family_spec_for_config
-from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from halo.weight_sync.registry import resolve_weight_sync_client
 from tests.common import ep_determinism
 from tests.common.equivalence.cp_equivalence import FAMILIES as CP_FAMILIES
 from tests.common.lora_sync_exactness import parse_row, row_families, syncable_moe_families
@@ -30,6 +30,7 @@ from tests.common.tiny_models import (
 )
 from tests.common.weight_push_exact import CHECKPOINTS as PUSH_EXACT_CHECKPOINTS
 from tests.common.weight_push_exact import parse_row as parse_push_exact_row
+from tests.common.weight_sync import WEIGHT_PUSH_BACKENDS
 from tests.gpu.manifest import _ETP_REFUSED_FAMILIES, MANIFEST
 
 MERGED_RESUME_SUITE = "trainers/lora/test_lora_merged_save_resume.py"
@@ -278,7 +279,7 @@ def test_every_engine_runs_the_push_exactness_rows_of_every_family_it_takes():
         ("qwen4_exp_text", "sglang"),
     }
     registry = ep_layer_class_by_model_type()
-    for backend in rollout_backends():
+    for backend in WEIGHT_PUSH_BACKENDS:
         refused = resolve_weight_sync_client(backend).UNSERVABLE_MODEL_TYPES
         served = {row.family for row, _ in rows if row.backend == backend}
         for family in syncable_moe_families():

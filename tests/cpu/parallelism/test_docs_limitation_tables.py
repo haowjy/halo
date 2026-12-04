@@ -20,10 +20,11 @@ from halo.distributed.parallelism_rules import AXES, SUPPORTED_AXIS_SETS
 from halo.distributed.pipeline_parallel.families import PP_SPEC_MAP
 from halo.distributed.tensor_parallel.parallelize_attention import TP_SHARDABLE_ATTENTION_CLASSES
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, MoEFamilySpec, find_moe_family_spec
-from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from halo.weight_sync.registry import resolve_weight_sync_client
 from scripts.docs.markdown import parse_tables
 from tests.common.repo import REPO_ROOT
 from tests.common.rosters import distributed_trainer_classes
+from tests.common.weight_sync import WEIGHT_PUSH_BACKENDS
 
 _PARALLELISM_INDEX = REPO_ROOT / "agent-docs" / "parallelism" / "README.md"
 _EXPERT_PARALLELISM = REPO_ROOT / "agent-docs" / "parallelism" / "expert-parallelism.md"
@@ -334,7 +335,7 @@ def _engine_refusal_table():
     return next(table for table in tables if table.headers[0] == "Family (`model_type`)")
 
 
-@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("backend", WEIGHT_PUSH_BACKENDS)
 def test_the_engine_table_ticks_match_the_clients_unservable_model_types(backend):
     """The table answers which family an engine takes an online update for; the client is what refuses it."""
     client = resolve_weight_sync_client(backend)

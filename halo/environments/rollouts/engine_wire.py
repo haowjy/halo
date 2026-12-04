@@ -9,6 +9,7 @@ from typing import Any
 from halo.environments.episodes.candidate_logprobs import parse_sglang_candidates
 from halo.environments.rollout_config import (
     SGLANG_BACKEND,
+    TRANSFORMERS_BACKEND,
     VLLM_BACKEND,
     RolloutConfig,
 )
@@ -98,7 +99,11 @@ def _capture_sglang(
     return ids, logprobs, choice.get("prompt_token_ids")
 
 
-_TOKEN_CAPTURE = {VLLM_BACKEND: _capture_vllm, SGLANG_BACKEND: _capture_sglang}
+_TOKEN_CAPTURE = {
+    VLLM_BACKEND: _capture_vllm,
+    SGLANG_BACKEND: _capture_sglang,
+    TRANSFORMERS_BACKEND: _capture_vllm,
+}
 
 
 def capture_generation_tokens(
@@ -132,7 +137,7 @@ def turn_from_chat_completion(data: dict[str, Any], config: RolloutConfig) -> Tu
         )
     candidates = None
     if config.capture_candidate_logprobs and token_ids is not None:
-        # SGLang only: a construction refusal keeps vLLM, which would return none here, off the knob.
+        # Only SGLang returns the flat candidate arrays this path reads.
         candidates = parse_sglang_candidates(
             choice.get("meta_info") or {}, len(token_ids), config.capture_candidate_logprobs
         )
@@ -242,7 +247,7 @@ def _template_fields(config: RolloutConfig, reasoning_effort: str | None) -> dic
     template_kwargs = dict(config.chat_template_kwargs or {})
     if reasoning_effort is not None:
         fields["reasoning_effort"] = reasoning_effort
-        if config.backend != VLLM_BACKEND:
+        if config.backend == SGLANG_BACKEND:
             # SGLang pops a nested copy into the top-level field, so a disagreement would resolve to the nested value.
             template_kwargs["reasoning_effort"] = reasoning_effort
     if template_kwargs:
@@ -263,12 +268,12 @@ def generation_control_fields(config: RolloutConfig, reasoning_effort: str | Non
 def capture_request_fields(config: RolloutConfig) -> dict[str, Any]:
     """In the engine's own spelling: SGLang ignores unknown keys, so vLLM's would be a no-op there."""
     fields: dict[str, Any] = {}
-    is_vllm = config.backend == VLLM_BACKEND
+    is_sglang = config.backend == SGLANG_BACKEND
     if config.capture_token_ids:
         # Sampled ids are recovered from the logprobs; top_logprobs=0 keeps one entry per token.
         fields["logprobs"] = True
         fields["top_logprobs"] = 0
-        if is_vllm:
+        if not is_sglang:
             # The server's own render is authoritative; a client-side re-render can differ.
             fields["return_token_ids"] = True
         else:
@@ -279,7 +284,7 @@ def capture_request_fields(config: RolloutConfig) -> dict[str, Any]:
                 # The candidates ride flat base64 arrays in meta_info instead of one JSON object per token.
                 fields["top_logprobs"] = config.capture_candidate_logprobs
                 fields["return_flat_raw_output_top_logprobs"] = True
-    if config.capture_routed_experts and not is_vllm:
+    if config.capture_routed_experts and is_sglang:
         # A per-request opt-in. start_len stays 0 so rows cover the full sequence, as build_rollout_routing expects.
         fields["return_routed_experts"] = True
     return fields

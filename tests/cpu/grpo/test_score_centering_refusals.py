@@ -47,7 +47,7 @@ def test_a_supported_run_and_a_run_with_the_knob_off_pass():
 @pytest.mark.parametrize(
     ("overrides", "args", "match"),
     [
-        ({"rollout_backend": "vllm"}, {}, "single API-server process"),
+        ({"rollout_backend": "vllm"}, {}, "only SGLang returns the flat candidate arrays"),
         ({"train_on_sampled_tokens": False}, {}, "train_on_sampled_tokens: false"),
         ({"rollout_top_p": 0.9}, {}, r"\{'rollout_top_p': 0.9\}"),
         ({"rollout_top_k": 20}, {}, r"\{'rollout_top_k': 20\}"),
