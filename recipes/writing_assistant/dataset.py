@@ -1,6 +1,7 @@
 """Export a writing-assistant world's situation starts as Halo JSONL."""
 
 import argparse
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,8 @@ from writing_assistant.corpus import Corpus
 from writing_assistant.corpus.release import may_leave, works_in
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import LOCAL_DEV
-from writing_assistant.suites.situations import ABOUT
+from writing_assistant.suites import SUBJECT
+from writing_assistant.suites.situations import ABOUT, Situations
 
 # Arrow infers a struct from each JSON object. Different actors or paths would become
 # nullable keys in every example, so these variable-key objects travel as JSON strings.
@@ -33,6 +35,7 @@ def export_world(
 ) -> int:
     """Write one row per selected situation start, never rollouts or scores."""
     count = 0
+    scene = Situations()
     corpus = corpus if corpus is not None else Corpus()
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as scratch:
@@ -75,6 +78,14 @@ def export_world(
                 }
                 for key in JSON_FIELDS:
                     row[key] = json.dumps(row[key], ensure_ascii=False)
+                if episode.split == "train" and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
+                    # The authored opening and scripted lines need no model. Check who gets the first delivery.
+                    delivery = asyncio.run(scene.next_delivery(episode, ""))
+                    if delivery is not None and episode.actors[delivery[0]] != SUBJECT:
+                        raise ValueError(
+                            f"{name}: live counterpart {delivery[0]!r} would run before the first subject turn; "
+                            "script that turn or give the first delivery to a subject"
+                        )
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 count += 1
         if not count:

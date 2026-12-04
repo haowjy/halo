@@ -60,7 +60,10 @@ on each eligible episode and log each under `judge/writing/<criterion>`.
 The request contains the transcript, reasoning, character briefs, file
 changes, starting files and visibility boundaries; use a trusted endpoint.
 
-Scripted counterparts come from the situation. For other cast names, supply
+Scripted counterparts come from the situation and need no model during reset.
+A train export refuses a situation whose first delivery would call a live
+counterpart; script that turn or give the first delivery to a subject.
+For live counterparts that take later turns, supply
 `counterpart_url` and `counterpart_model` (and, if needed, the name of the
 key variable in `counterpart_api_key_env`). A live counterpart runs on
 writing-assistant's PydanticAI harness, so it needs the `bench` extra
