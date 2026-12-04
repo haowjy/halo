@@ -271,13 +271,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             state.compactions += 1
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
-        state = trajectory.info[_STATE]
-        return (
-            super().rollout_metrics(trajectory)
-            | trajectory.info.get(_OUTCOMES, {})
-            | {f"episode/{check}_on": float(check in state.active_judges) for check in (*_CHECKS, _ALWAYS_ON)}
-            | {"episode/compactions": float(state.compactions)}
-        )
+        return super().rollout_metrics(trajectory) | trajectory.info.get(_OUTCOMES, {})
 
     def _reset_single(self, prompt, context=None):
         if self._counterpart is not None:
@@ -519,6 +513,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/subject_words": float(sum(len(line.split()) for line in lines)),
             "episode/repetition_loops": float(repetition["loop_count"]),
             "episode/repetition_severity": repetition["severity"],
+            "episode/compactions": float(state.compactions),
+            **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_CHECKS, _ALWAYS_ON)},
         }
         # A policy stall is a scored failure, not an infrastructure fault.
         if episode.status == "failed" and episode.failure_reason != "stall_loop":
@@ -567,11 +563,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     def _episode_facts(self, trajectory: Trajectory) -> frozenset[str]:
         outcomes = trajectory.info[_OUTCOMES]
-        active = trajectory.info[_STATE].active_judges
         return frozenset(
             fact
             for fact in self.EPISODE_FACTS
-            if outcomes.get(f"outcome/{fact}") or (fact.endswith("_off") and fact.removesuffix("_off") not in active)
+            if outcomes.get(f"outcome/{fact}")
+            or (fact.endswith("_off") and not outcomes[f"episode/{fact.removesuffix('_off')}_on"])
         )
 
     def _release_episode(self, episode_id: int) -> None:

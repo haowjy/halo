@@ -164,7 +164,14 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     metrics = env.rollout_metrics(done.trajectory)
     assert metrics["episode/voice_slip_on"] == metrics["episode/leak_on"] == 0.0
     assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
-    assert env.rollout_metrics(done.trajectory)["episode/tool_calls"] == 10
+    assert metrics["episode/tool_calls"] == 10
+    assert metrics["episode/repetition_loops"] == metrics["episode/compactions"] == 0.0
+    assert {key for key in metrics if key.startswith("episode/") and key.endswith("_on")} == {
+        "episode/addressed_to_grader_on",
+        *(f"episode/{fact.removesuffix('_off')}_on" for fact in env.EPISODE_FACTS if fact.endswith("_off")),
+    }
+    env._release_episode(episode_ids[0])
+    assert env.rollout_metrics(done.trajectory) == metrics
     env.cleanup(episode_ids)
     assert env.get_trajectories(episode_ids) == [None]
     with pytest.raises(KeyError):
@@ -386,14 +393,16 @@ def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
         call["id"] for msg in view for call in msg.get("tool_calls", [])
     }
     assert any(msg.get("tool_call_id") == "list" for msg in view)
-    assert env.rollout_metrics(result.trajectory)["episode/compactions"] >= 1
     assert [msg.to_dict(include_thinking=True) for msg in env.observation_view(result.trajectory.messages)] == view
     earlier = env.observation_view(result.trajectory.messages[:first_prefix])
     assert [msg.to_dict(include_thinking=True) for msg in earlier] == first.observation
+    step(tool_calls=[_tool("conversation_end", "end", reason="Done.")])
+    done = step("The draft is saved.")
+    assert env.rollout_metrics(done.trajectory)["episode/compactions"] >= 1
 
 
 def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
-    env, step = play(
+    _, step = play(
         compaction_context_window=400,
         compaction_reserve_tokens=100,
         compaction_keep_recent_tokens=140,
@@ -413,7 +422,6 @@ def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
     assert handoff.observation[0]["content"] == "Editor"
     assert all("writer-only.md" not in msg["content"] for msg in handoff.observation)
     assert all("[Compacted earlier turns]" not in msg["content"] for msg in handoff.observation)
-    assert env.rollout_metrics(handoff.trajectory)["episode/compactions"] == 1
 
 
 if __name__ == "__main__":
