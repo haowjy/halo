@@ -98,17 +98,18 @@ class EpisodeScoringMixin:
                 f"reward term name(s) {taken} are shaping components of {type(self).__name__}; "
                 f"pick another name for the term"
             )
+        facts = self.episode_facts()
         unknown = sorted(
-            f"{term.name}.{check.name}: {check.unless!r}"
+            f"{term.name}{suffix}: {unless!r}"
             for term in self._rewards.external_terms
             if isinstance(term, JudgeTerm)
-            for check in term.checks
-            if check.unless is not None and check.unless not in self.episode_facts()
+            for suffix, unless in (("", term.unless), *((f".{check.name}", check.unless) for check in term.checks))
+            if unless is not None and unless not in facts
         )
         if unknown:
             raise ValueError(
-                f"judge check(s) {unknown} stand exempt under episode facts {type(self).__name__} never establishes "
-                f"(it establishes {sorted(self.episode_facts()) or 'none'})"
+                f"judge term or check {unknown} stands exempt under episode facts {type(self).__name__} never establishes "
+                f"(it establishes {sorted(facts) or 'none'})"
             )
         if hasattr(type(self), "_compute_reward"):
             raise TypeError(

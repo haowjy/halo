@@ -9,6 +9,7 @@ from typing import Any
 
 from writing_assistant.corpus import Corpus
 from writing_assistant.corpus.release import may_leave, works_in
+from writing_assistant.episode import norm_path
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import LOCAL_DEV
 from writing_assistant.suites import SUBJECT
@@ -16,13 +17,19 @@ from writing_assistant.suites.situations import ABOUT, Situations
 
 # Arrow infers a struct from each JSON object. Different actors or paths would become
 # nullable keys in every example, so these variable-key objects travel as JSON strings.
-JSON_FIELDS = ("task", "files", "file_revs", "file_acl")
+WORKSPACE_FIELDS = ("files", "file_revs", "file_acl")
+JSON_FIELDS = ("task", *WORKSPACE_FIELDS)
 CONTEXT_FIELDS = (*JSON_FIELDS, "kind", "world", "situation_id", "split", "initial_state", "origin")
 
 
 def reject_private(split: str, paths: set[str]) -> None:
     if split == LOCAL_DEV or any(LOCAL_DEV in Path(path).parts for path in paths):
         raise ValueError("local_dev worlds and paths cannot leave the writing-assistant library")
+
+
+def workspace_only[T](entries: dict[str, T]) -> dict[str, T]:
+    """Exclude the reserved scorer directory from legacy workspaces."""
+    return {path: value for path, value in entries.items() if norm_path(path).split("/", 1)[0] != "held"}
 
 
 def export_world(
@@ -66,9 +73,9 @@ def export_world(
                 row: dict[str, Any] = {
                     "prompt": task["payload"]["request"],
                     "task": task,
-                    "files": episode.files,
-                    "file_revs": episode.file_revs,
-                    "file_acl": acl,
+                    "files": workspace_only(episode.files),
+                    "file_revs": workspace_only(episode.file_revs),
+                    "file_acl": workspace_only(acl),
                     "kind": kind,
                     "world": world,
                     "situation_id": name,
@@ -78,7 +85,9 @@ def export_world(
                 }
                 for key in JSON_FIELDS:
                     row[key] = json.dumps(row[key], ensure_ascii=False)
-                if episode.split == "train" and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
+                if episode.split == "train" and any(
+                    cast not in (SUBJECT, "scripted") for cast in episode.actors.values()
+                ):
                     # The authored opening and scripted lines need no model. Check who gets the first delivery.
                     delivery = asyncio.run(scene.next_delivery(episode, ""))
                     if delivery is not None and episode.actors[delivery[0]] != SUBJECT:

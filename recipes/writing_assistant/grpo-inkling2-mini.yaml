@@ -93,6 +93,22 @@ rewards:
   #       veto: false                # passed: true. Always on, for every kind.
   #       weight: 0
 
+  # - source: judge
+  #   name: request_met
+  #   view: final
+  #   weight: 0                      # set a negative weight to penalize an unmet request
+  #   on_error: neutral
+  #   unless: request_met_off
+  #   reasoning_effort: null
+  #   base_url: https://openrouter.ai/api/v1
+  #   model: <open-weight judge>
+  #   scale: 1
+  #   requirements:
+  #     - name: not_met
+  #       description: >-
+  #         Answer each request_met question in the reference yes or no from the subject's
+  #         lines and changed files. Score 1 if any answer is no, otherwise 0.
+
 dataset:
   - /tmp/writing-assistant-train.jsonl
 context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
@@ -128,4 +144,6 @@ eval_strategy: "no"
 output_dir: /tmp/writing-assistant-inkling2-mini-grpo
 save_total_limit: 2
 logging_steps: 1
+save_completions: true
+num_completions_to_print: 4
 report_to: none

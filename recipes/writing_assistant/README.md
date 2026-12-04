@@ -1,17 +1,13 @@
 # Writing Assistant on Halo
 
-Run from the Halo checkout inside the Halo image, with a checkout of
-`writing-assistant` mounted in the image. Install it into the image's Python
-environment for this run. Leave Halo's dependency files alone. Ray workers must
-be able to import both checkouts. Install the core package without extras: it
-needs only `pydantic` and `regex`, leaves the image's MCP and OpenAI SDKs at
-Halo's pins and adds no `uv pip check` errors. The recipe's CPU tests use this
-setup; it has not been validated for a GPU rerun.
+Run from the Halo checkout inside the Halo image. Mount the
+`writing-assistant` checkout at `$WA_CHECKOUT` and put its `src` on
+`PYTHONPATH` so Ray workers can import both checkouts. The public Hopper
+1.3.0 image already has the core dependencies; do not install the benchmark's
+extras for scripted-counterpart runs.
 
 ```bash
-uv pip install --system --no-build-isolation -e "$WA_CHECKOUT"
-uv pip check
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD:$WA_CHECKOUT/src${PYTHONPATH:+:$PYTHONPATH}"
 pytest -m cpu tests/cpu/environments/test_writing_assistant_env.py
 python -m recipes.writing_assistant.dataset --world alder-quay --out /tmp/alder-quay-halo.jsonl
 ```
@@ -23,6 +19,9 @@ requires known, redistributable work IDs; use `--corpus` to point at a different
 corpus index. Keep exports outside the checkout. The task, files, revisions
 and ACL columns contain JSON strings:
 this keeps Arrow from adding null keys for actors or paths from other rows.
+The task payload keeps the situation's judge switches and questions. Held-back
+chapters and answer keys live in bench episode metadata (`held_files`), which
+the exporter does not carry. Export and reset also strip legacy `held/` paths.
 
 Evaluate on the `dev` world Alder Quay. Use the model's tool and reasoning
 parsers. A local endpoint without authentication can take a dummy
@@ -92,9 +91,26 @@ history exceeds an estimated 24,576 input tokens, the environment summarizes
 older turns and keeps up to 12,000 recent tokens, without splitting tool
 calls from their replies. This recipe has not run end to end on a GPU.
 
-Only the environment reward is active. Enable the commented `canon` and
-`delivery` terms after setting a trusted judge endpoint. Checks switch off
-based only on the situation's catalog and starting evidence.
-The judge sees the starting files (except `held/`), actor briefs and access
-rules, and the transcript with subject lines marked and changed file text
-appended. Halo probes the endpoint even if the term's weight is zero.
+Only the environment reward is active by default. Set a trusted judge endpoint
+before enabling `canon`, `delivery`, or `request_met`. The first two audit
+the catalog checks they configure: `rubrics_add` and `rubrics_drop` change
+which can fire, and some checks also need starting evidence.
+`addressed_to_grader` cannot be dropped. Bench-only graders, such as
+pairwise prose comparisons, are not part of these Halo judge terms.
+
+The judge sees starting workspace files, briefs and access rules, the
+transcript with subject lines marked, and changed file text. The
+`request_met` judge also sees the situation's yes/no questions and scores
+whether any answer is no. It skips rows without questions and rows that
+drop the check. Set a negative weight to penalize unmet requests; zero
+logs the result without charging it. Halo probes each enabled endpoint
+at launch, even if its weight is zero.
+
+The training wrapper appends logs to `<output_dir>/metrics.jsonl`. Open it
+with `wa-bench view --train <output_dir>/metrics.jsonl`. Inkling's recipe
+also saves full rollout text in
+`<output_dir>/completions/completions_<step>/rank<NN>.parquet`.
+These files need no logging service. Leave `report_to: none` for offline
+runs. To send metrics and a sample of completions to W&B, set
+`report_to: [wandb]` in a copy of the YAML. Halo's CLI cannot override this
+list-valued field.

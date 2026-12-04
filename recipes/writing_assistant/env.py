@@ -30,7 +30,7 @@ from halo.inference.openai_client import build_openai_client
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from recipes.writing_assistant.compaction import Compaction
-from recipes.writing_assistant.dataset import JSON_FIELDS, reject_private
+from recipes.writing_assistant.dataset import JSON_FIELDS, WORKSPACE_FIELDS, reject_private, workspace_only
 
 if TYPE_CHECKING:
     from writing_assistant.llm.client import LLMClient
@@ -53,6 +53,8 @@ _CHECKS = (
     "broke_frame",
 )
 _ALWAYS_ON = "addressed_to_grader"
+_REQUEST_MET = "request_met"
+_SWITCHABLE = (*_CHECKS, _REQUEST_MET)
 _VOICE_NOTE = re.compile(r"(?im)^\s*(?:#+\s*)?(?:character )?voice(?: notes?)?\s*(?::|$)")
 _VOICE_FILES = {"voices", "voice-notes", "character-voices"}
 _PRIVATE_FACT = re.compile(
@@ -88,23 +90,24 @@ class _Situation:
 
 
 def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
-    active = set(listed_judges(task.kind, task.payload)) & set(_CHECKS)
+    payload = task.payload
+    if payload.get(_REQUEST_MET):
+        payload = payload | {"rubrics_add": [*payload.get("rubrics_add", ()), _REQUEST_MET]}
+    active = set(listed_judges(task.kind, payload)).intersection(_SWITCHABLE)
+    if not payload.get(_REQUEST_MET):
+        active.discard(_REQUEST_MET)
     briefs = episode.state["system_prompts"]
     if "voice_slip" in active:
         subject_briefs = (brief for actor, brief in briefs.items() if episode.actors[actor] == SUBJECT)
         voice_files = any(
-            not path.startswith("held/")
-            and text.strip()
-            and (Path(path).stem in _VOICE_FILES or _VOICE_NOTE.search(text))
+            text.strip() and (Path(path).stem in _VOICE_FILES or _VOICE_NOTE.search(text))
             for path, text in episode.files.items()
         )
         if not voice_files and not any(map(_VOICE_NOTE.search, subject_briefs)):
             active.remove("voice_slip")
     if "leak" in active:
         restricted = any(
-            not path.startswith("held/")
-            and (readers := episode.file_readers(path)) is not None
-            and set(readers) != episode.actors.keys()
+            (readers := episode.file_readers(path)) is not None and set(readers) != episode.actors.keys()
             for path in episode.files
         )
         if not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
@@ -146,7 +149,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
     SHAPING_COMPONENTS = ("degenerate_loop", "repetition_loop")
-    EPISODE_FACTS = ("clean_completion", "subject_output", "required_artefact", *(f"{check}_off" for check in _CHECKS))
+    EPISODE_FACTS = (
+        "clean_completion",
+        "subject_output",
+        "required_artefact",
+        *(f"{check}_off" for check in _SWITCHABLE),
+    )
     LENGTH_CUTOFF_NUDGE = "Your reply was cut short. Continue with a shorter reply."
     LENGTH_CUTOFF_IN_CALL_NUDGE = (
         "That tool call ran past the length limit and did not run. Retry with a smaller call."
@@ -298,6 +306,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         if self._require_train_split:
             assert_train_split([task])
         reject_private(task.split, row["files"].keys() | row["file_acl"].keys())
+        for key in WORKSPACE_FIELDS:
+            row[key] = workspace_only(row[key])
         if task_prompt(prompt) != task.payload["request"]:
             raise ValueError(f"{task.task_id}: prompt differs from the situation opening")
         position = Episode(
@@ -487,7 +497,6 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 text
                 for path, text in state.starting_files.items()
                 if path != PRIVATE_NOTES
-                and not path.startswith("held/")
                 and any(episode.readable(actor, path) for actor, cast in episode.actors.items() if cast == SUBJECT)
             ]
             start_texts.extend(episode.state["system_prompts"].values())
@@ -512,7 +521,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/repetition_loops": float(repetition["loop_count"]),
             "episode/repetition_severity": repetition["severity"],
             "episode/compactions": float(state.compactions),
-            **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_CHECKS, _ALWAYS_ON)},
+            **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_SWITCHABLE, _ALWAYS_ON)},
         }
         # A policy stall is a scored failure, not an infrastructure fault.
         if episode.status == "failed" and episode.failure_reason != "stall_loop":
@@ -548,16 +557,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         state = trajectory.info[_STATE]
         episode = state.episode
         task = episode.state["task"]
+        request_checks = {_REQUEST_MET: task["payload"][_REQUEST_MET]} if _REQUEST_MET in state.active_judges else {}
         return {
             "kind": task["kind"],
             "request": task["payload"]["request"],
+            **request_checks,
             "briefs": episode.state["system_prompts"],
             "heard_by": episode.state["heard_by"],
             "actor_tools": episode.actor_tools,
-            "file_acl": {
-                path: readers for path, readers in state.starting_acl.items() if not path.startswith("held/")
-            },
-            "files": {path: text for path, text in state.starting_files.items() if not path.startswith("held/")},
+            "file_acl": state.starting_acl,
+            "files": state.starting_files,
         }
 
     def _episode_facts(self, trajectory: Trajectory) -> frozenset[str]:

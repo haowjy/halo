@@ -40,6 +40,7 @@ import logging
 from collections.abc import Container, Sequence
 
 from datasets import DatasetDict, Features
+from transformers import TrainerCallback
 from trl import GRPOConfig
 
 from halo.config_validation import reject_unsupported_args
@@ -384,7 +385,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
     return DatasetDict(processed)
 
 
-def main():
+def main(*, extra_callbacks: Sequence[TrainerCallback] = ()) -> None:
     args, env_config, async_config, grpo_config, model_config, dist_args = parse_script_args(
         EnvironmentalGRPOScriptArguments,
         EnvironmentConfig,
@@ -572,6 +573,7 @@ def main():
         # A trajectory accumulates every turn, so MFU would be reported against a length batches routinely exceed.
         max_seq_len=full_trajectory_tokens,
     )
+    callbacks.extend(extra_callbacks)
     export_processor = load_export_processor(model_config, args, tokenizer)
     trainer = DistributedAsyncEnvironmentalGRPOTrainer(
         model=model,

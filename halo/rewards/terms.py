@@ -300,6 +300,7 @@ class JudgeTerm(ScoredTerm):
     temperature: float | None = None
     max_tokens: int = 8192
     context: str | None = None
+    unless: str | None = None
     include_reference: bool = True
     include_reasoning: bool = True
     max_view_chars: int = 60_000
@@ -328,6 +329,8 @@ class JudgeTerm(ScoredTerm):
         require_text(owner, model=self.model, base_url=self.base_url, api_key_env=self.api_key_env)
         if self.context is not None:
             require_text(owner, context=self.context)
+        if self.unless is not None:
+            require_text(owner, unless=self.unless)
         require_int(owner, ge=1, scale=self.scale, max_tokens=self.max_tokens, max_view_chars=self.max_view_chars)
         if self.checks and differs_from_default(self, "scale"):
             raise ValueError(

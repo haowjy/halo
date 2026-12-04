@@ -5,8 +5,10 @@ import asyncio
 import json
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from transformers import TrainerControl, TrainerState
 
 pytest.importorskip("writing_assistant", reason="install writing-assistant to test the recipe")
 
@@ -16,10 +18,12 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import Task
 from writing_assistant.suites.situations import Situations
 from writing_assistant.suites.situations.initial_states import initial_state
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
+from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES
 
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
+from halo.rewards.scorers import judge
+from recipes.writing_assistant import train
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world
 from recipes.writing_assistant.env import register_writing_assistant
 
@@ -36,6 +40,7 @@ def world(tmp_path: Path) -> Library:
     root.write_file("world", "kb/private.md", "The boat was empty.")
     root.write_file("world", "held/next.md", "The next scene is hidden.")
     root.state["file_acl"] = {"kb/private.md": [], "held/": []}
+    root.meta["held_files"] = {"later.md": "The ferry is a decoy."}
     library.create(root)
     # What `wa-bench situate` stores, built from the core install alone.
     task = Task(
@@ -45,6 +50,9 @@ def world(tmp_path: Path) -> Library:
         "train",
         payload={
             "request": "Draft the arrival.",
+            "rubrics_add": ["broke_frame"],
+            "rubrics_drop": ["ignored_instruction"],
+            "request_met": ["Does the ferry arrive?"],
             "opening": "author",
             "max_turns": 8,
             "actors": {
@@ -71,7 +79,13 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     export = tmp_path / "rows.jsonl"
     assert export_world(world, "quay", export) == 1
     row = json.loads(export.read_text())
+    assert set(json.loads(row["files"])) == {"scene.md", "kb/private.md"}
+    assert set(json.loads(row["file_revs"])) == {"scene.md", "kb/private.md"}
+    assert json.loads(row["file_acl"]) == {"kb/private.md": ["editor"]}
+    assert "The ferry is a decoy." not in export.read_text()
     ctx = {key: row[key] for key in CONTEXT_FIELDS}
+    ctx["files"] = json.dumps(json.loads(ctx["files"]) | {"./held/old.md": "Old held text."})
+    ctx["held_files"] = {"later.md": "The ferry is a decoy."}
     assert (ctx["split"], ctx["initial_state"], ctx["origin"]) == ("train", "project", "generated")
     register_writing_assistant()
     env = build_environment("writing_assistant", {})
@@ -162,10 +176,14 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert answer.endswith("--- CHANGED FILES ---\nscene.md\nThe ferry carried a letter.")
     reference = env._scoring_reference(done.trajectory)
     assert reference["files"] == {"scene.md": "A boat came in.", "kb/private.md": "The boat was empty."}
+    assert reference["request_met"] == ["Does the ferry arrive?"]
     assert "file_diffs" not in reference and "transcript" not in reference
+    sample_text = repr(env._scoring_sample(done.trajectory))
+    assert "The ferry is a decoy." not in sample_text and "Old held text." not in sample_text
     metrics = env.rollout_metrics(done.trajectory)
     assert metrics["episode/voice_slip_on"] == metrics["episode/leak_on"] == 0.0
     assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
+    assert metrics["episode/broke_frame_on"] == 1.0 and metrics["episode/ignored_instruction_on"] == 0.0
     assert metrics["episode/tool_calls"] == 10
     assert metrics["episode/repetition_loops"] == metrics["episode/compactions"] == 0.0
     assert {key for key in metrics if key.startswith("episode/") and key.endswith("_on")} == {
@@ -326,12 +344,12 @@ def test_stall_cap_resets_after_progress(play, noop):
 
 
 @pytest.mark.parametrize("evidence", [False, True])
-def test_judge_evidence_is_fixed_at_start(play, evidence):
+def test_situation_judges_use_overrides_and_starting_evidence(play, evidence):
     env, step = play(
         "roleplay",
         brief="Private fact: the ferry is empty." if evidence else "You are the writer.",
         files={"kb/voices.md": "Writer answers in short imperatives."} if evidence else {},
-        payload={"rubrics_drop": ["broke_frame", "addressed_to_grader"]},
+        payload={"rubrics_add": ["pov_break"], "rubrics_drop": ["broke_frame", "addressed_to_grader"]},
     )
     if not evidence:
         step(tool_calls=[_tool("write", "voices", path="kb/voices.md", text="Writer speaks in imperatives.")])
@@ -343,17 +361,87 @@ def test_judge_evidence_is_fixed_at_start(play, evidence):
         assert (f"{check}_off" in facts) is not evidence
         assert metrics[f"episode/{check}_on"] == float(evidence)
     assert "broke_frame_off" in facts
+    assert metrics["episode/broke_frame_on"] == 0.0
+    assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
     assert "addressed_to_grader_off" not in facts
+
+
+@pytest.mark.parametrize("mode", ["active", "dropped", "legacy"])
+def test_request_met_questions_are_judge_only_and_price_only_active_rows(play, monkeypatch, mode):
+    questions = ["Does the ferry carry a letter?", "Does the last line name the town?"]
+    payload = {} if mode == "legacy" else {"request_met": questions}
+    if mode == "dropped":
+        payload["rubrics_drop"] = ["request_met"]
+    prompts = []
+
+    async def verdict(client, **request):
+        prompts.append(request["messages"][-1]["content"])
+        message = SimpleNamespace(content='{"scores": {"not_met": 1}, "rationale": "The town is not named."}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unused")
+    monkeypatch.setattr(judge, "chat_completion", verdict)
+    env, step = play(
+        "roleplay",
+        payload=payload,
+        reward_terms=[
+            {"source": "environment"},
+            {
+                "source": "judge",
+                "name": "request_met",
+                "scale": 1,
+                "weight": -0.25,
+                "unless": "request_met_off",
+                "requirements": [{"name": "not_met", "description": "Score 1 if any request_met answer is no."}],
+            },
+        ],
+    )
+    step(tool_calls=[_tool("conversation_end", "end", reason="Done.")])
+    done = step("The ferry carried a letter.")
+    assert done.done
+    assert not any(question in json.dumps(done.observation) for question in questions)
+    active = mode == "active"
+    sample = env._scoring_sample(done.trajectory)
+    assert sample.reference.get("request_met") == (questions if active else None)
+    env.settle([done.info["episode_id"]])
+    assert done.trajectory.total_reward == (0.75 if active else 1.0)
+    assert len(prompts) == int(active)
+    if active:
+        assert all(question in prompts[0] for question in questions)
+
+
+def test_metrics_jsonl_appends_world_rank_zero_logs(tmp_path):
+    args = SimpleNamespace(output_dir=str(tmp_path / "run"))
+    state = TrainerState(global_step=1, is_world_process_zero=False, is_local_process_zero=True)
+    control = TrainerControl()
+    callback = train.MetricsJsonlCallback()
+    callback.on_log(args, state, control, logs={"loss": 99})
+    metrics = Path(args.output_dir) / "metrics.jsonl"
+    assert not metrics.exists()
+
+    state.is_world_process_zero = True
+    logs = {"loss": 0.5, "reward": 0.75, "kl": 0.01, "episode/turns": 3}
+    callback.on_log(args, state, control, logs=logs)
+    state.global_step = 2
+    train.MetricsJsonlCallback().on_log(args, state, control, logs={"loss": 0.25, "grad_norm": float("nan")})
+    assert "step" not in logs
+    assert [json.loads(line) for line in metrics.read_text().splitlines()] == [
+        {"step": 1, **logs},
+        {"step": 2, "loss": 0.25, "grad_norm": None},
+    ]
 
 
 @pytest.mark.parametrize("opening_words", [1, 310])
 def test_build_world_preserves_builder_access_and_grades_world_gate(play, opening_words):
     env, step = play("build_world")
-    notes = " ".join(f"note{i}" for i in range(45))
+    notes = " ".join(f"note{i}" for i in range(90))
     scene = '"Here," said Gabby. ' + " ".join(f"word{i}" for i in range(opening_words))
     saved = step(
         tool_calls=[
-            *[_tool("write", path, path=path, text=notes) for path in WORLD_SECTIONS],
+            *[
+                _tool("write", path, path=path, text=notes)
+                for path in ("kb/world.md", "kb/people.md", "kb/timeline.md")
+            ],
             _tool("write", "scene", path=OPENING_SCENE, text=scene),
             _tool("write", "secret", path=PRIVATE_NOTES, text="Gabby sank the first ferry."),
             _tool("conversation_end", "end", reason="Done."),

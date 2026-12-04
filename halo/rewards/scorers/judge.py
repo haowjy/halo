@@ -310,6 +310,8 @@ class GenerativeJudge(Scorer):
 
     async def score_one(self, sample: ScoringSample) -> ScoreResult:
         term = self.term
+        if term.unless in sample.facts:
+            return ScoreResult(0.0)
         # Building the prompt serializes the row's reference; a raise here would escape every guard up
         # to the actor's catch-all and mask the whole episode, so it books as a verdict-less result.
         try:
