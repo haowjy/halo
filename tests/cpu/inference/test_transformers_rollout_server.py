@@ -22,8 +22,6 @@ from scripts.inference.transformers_rollout_server import (
 )
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
-pytestmark = pytest.mark.cpu
-
 
 @pytest.fixture
 def rollout(tmp_path):
@@ -241,3 +239,7 @@ def test_parse_inkling_message(blocks, reasoning, content, names):
         assert call["id"] == f"call_{index}"
         assert call["type"] == "function"
         assert json.loads(call["function"]["arguments"]) == ({"path": "ch1.md"} if index == 0 else {})
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
