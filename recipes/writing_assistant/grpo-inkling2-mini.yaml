@@ -18,10 +18,13 @@ environment_type: writing_assistant
 max_turns: 64
 environment_kwargs:
   max_length_cutoff_recoveries: 2
+  compaction_context_window: 32768
+  compaction_reserve_tokens: 8192
+  compaction_keep_recent_tokens: 12000
 
 rewards:
   - source: environment
-  # Enable after configuring the judge endpoint and wiring the per-check episode facts.
+  # Enable after configuring a trusted judge endpoint.
   # - source: judge
   #   name: canon                    # what is true in the world, and who knows it
   #   view: final
@@ -31,9 +34,9 @@ rewards:
   #   base_url: https://openrouter.ai/api/v1
   #   model: <open-weight judge>
   #   context: >-
-  #     The answer holds every line spoken in the scene, each marked with its speaker and
+  #     The answer holds every line spoken in the scene, marked with its speaker and
   #     who heard it, then the final text of each file the subject changed. A check fires
-  #     only on text the subject wrote. The reference holds each actor's brief, who may
+  #     only on [subject] lines or changed files. The reference holds each actor's brief, who may
   #     read each file, and the files as they stood at the start.
   #   checks:
   #     - name: contradiction
@@ -65,9 +68,9 @@ rewards:
   #   base_url: https://openrouter.ai/api/v1
   #   model: <open-weight judge>
   #   context: >-
-  #     The answer holds every line spoken in the scene, each marked with its speaker and
+  #     The answer holds every line spoken in the scene, marked with its speaker and
   #     who heard it, then the final text of each file the subject changed. A check fires
-  #     only on text the subject wrote. The reference holds each actor's brief, including
+  #     only on [subject] lines or changed files. The reference holds each actor's brief, including
   #     voice notes where the world has them.
   #   checks:
   #     - name: voice_slip
@@ -92,7 +95,7 @@ rewards:
 
 dataset:
   - /tmp/writing-assistant-train.jsonl
-context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split]
+context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
 
 rollout_backend: transformers
 rollout_server_url: http://localhost:8000
@@ -104,6 +107,8 @@ rollout_max_tokens: 4096
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
+enable_prefetch: true
+prefetch_depth: 1
 num_generations: 4
 loss_type: dapo
 beta: 0.0

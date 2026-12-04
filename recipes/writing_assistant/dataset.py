@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from writing_assistant.corpus import Corpus
+from writing_assistant.corpus.release import may_leave, works_in
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import LOCAL_DEV
 from writing_assistant.suites.situations import ABOUT
@@ -13,7 +15,7 @@ from writing_assistant.suites.situations import ABOUT
 # Arrow infers a struct from each JSON object. Different actors or paths would become
 # nullable keys in every example, so these variable-key objects travel as JSON strings.
 JSON_FIELDS = ("task", "files", "file_revs", "file_acl")
-CONTEXT_FIELDS = (*JSON_FIELDS, "kind", "world", "situation_id", "split")
+CONTEXT_FIELDS = (*JSON_FIELDS, "kind", "world", "situation_id", "split", "initial_state", "origin")
 
 
 def reject_private(split: str, paths: set[str]) -> None:
@@ -21,15 +23,24 @@ def reject_private(split: str, paths: set[str]) -> None:
         raise ValueError("local_dev worlds and paths cannot leave the writing-assistant library")
 
 
-def export_world(library: Library, world: str, out: Path, kinds: set[str] | None = None) -> int:
+def export_world(
+    library: Library,
+    world: str,
+    out: Path,
+    kinds: set[str] | None = None,
+    *,
+    corpus: Corpus | None = None,
+) -> int:
     """Write one row per selected situation start, never rollouts or scores."""
     count = 0
+    corpus = corpus if corpus is not None else Corpus()
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as scratch:
         pending = Path(scratch) / out.name
         with pending.open("w", encoding="utf-8") as stream, library.open(world) as store, store.reading():
             root = store.load(world, at=0)
             reject_private(root.split, root.files.keys() | root.state.get("file_acl", {}).keys())
+            root_works = works_in(root.state) | works_in(root.meta)
             for name in store.situations():
                 episode = store.load(name, at=0)
                 if episode.suite != "situations":
@@ -40,6 +51,15 @@ def export_world(library: Library, world: str, out: Path, kinds: set[str] | None
                     continue
                 acl = episode.state.get("file_acl", {})
                 reject_private(episode.split, episode.files.keys() | acl.keys())
+                provenance = root.meta | episode.meta | task["payload"]
+                origin = provenance.get("origin", "generated")
+                work_ids = root_works | works_in(episode.state) | works_in(episode.meta)
+                corpus_start = any(
+                    metadata.get("origin") in {"corpus", "public-domain"}
+                    for metadata in (root.meta, episode.meta, task["payload"])
+                )
+                if (work_ids or corpus_start) and (not work_ids or not may_leave(corpus, work_ids)):
+                    raise ValueError(f"{name}: corpus work metadata is missing or not redistributable")
                 row: dict[str, Any] = {
                     "prompt": task["payload"]["request"],
                     "task": task,
@@ -50,6 +70,8 @@ def export_world(library: Library, world: str, out: Path, kinds: set[str] | None
                     "world": world,
                     "situation_id": name,
                     "split": episode.split,
+                    "initial_state": provenance.get("initial_state", "project"),
+                    "origin": origin,
                 }
                 for key in JSON_FIELDS:
                     row[key] = json.dumps(row[key], ensure_ascii=False)
@@ -65,10 +87,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world", required=True)
     parser.add_argument("--library", type=Path, help="Library root (defaults to WA_LIBRARY or the usual library).")
+    parser.add_argument("--corpus", type=Path, help="Corpus index root (defaults to the usual corpus cache).")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--kinds", nargs="+", choices=tuple(ABOUT))
     args = parser.parse_args()
-    count = export_world(Library(args.library), args.world, args.out, set(args.kinds) if args.kinds else None)
+    count = export_world(
+        Library(args.library),
+        args.world,
+        args.out,
+        set(args.kinds) if args.kinds else None,
+        corpus=Corpus(args.corpus) if args.corpus else None,
+    )
     print(f"{count} situations → {args.out}")  # noqa: T201
 
 

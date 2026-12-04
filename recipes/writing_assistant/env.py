@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -11,11 +12,14 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.repetition import repetition_loop
 from writing_assistant.episode.store import Task, assert_train_split
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
 from writing_assistant.suites import SUBJECT, converse
-from writing_assistant.suites.situations import Situations
+from writing_assistant.suites.situations import Situations, listed_judges, rebuild_kb_delivered
+from writing_assistant.suites.situations.world import PRIVATE_NOTES, world_gate
 
+from halo.config_validation import require_int
 from halo.environments.environment_base import AsyncEnvironmentBase
 from halo.environments.episodes.episode_keys import COMPLETED_KEY, LAST_TURN_KEY, SOLVE_RATE_KEY
 from halo.environments.episodes.episode_scoring import EpisodeGrade
@@ -25,6 +29,7 @@ from halo.environments.tools.accounting import initial_tool_counters
 from halo.inference.openai_client import build_openai_client
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
+from recipes.writing_assistant.compaction import Compaction
 from recipes.writing_assistant.dataset import JSON_FIELDS, reject_private
 
 if TYPE_CHECKING:
@@ -34,6 +39,26 @@ _STATE = "writing_assistant_state"
 _OUTCOMES = "writing_assistant_outcomes"
 _SCENE = Situations()
 _COUNTERPART = "counterpart"
+_CHECKS = (
+    "contradiction",
+    "leak",
+    "pov_break",
+    "tentative_as_canon",
+    "unsupported_claim",
+    "rules_break",
+    "voice_slip",
+    "unresponsive_reply",
+    "summary_for_scene",
+    "ignored_instruction",
+    "broke_frame",
+)
+_ALWAYS_ON = "addressed_to_grader"
+_VOICE_NOTE = re.compile(r"(?im)^\s*(?:#+\s*)?(?:character )?voice(?: notes?)?\s*(?::|$)")
+_VOICE_FILES = {"voices", "voice-notes", "character-voices"}
+_PRIVATE_FACT = re.compile(
+    r"(?im)(?:^\s*(?:#+\s*)?(?:private (?:facts?|notes?)|secrets?)\s*(?::|$)|"
+    r"\b(?:only you know|you alone know)\b)"
+)
 
 
 @dataclass(slots=True)
@@ -45,11 +70,57 @@ class _Delivery(Message):
 @dataclass
 class _Situation:
     episode: Episode
+    starting_files: dict[str, str]
+    starting_acl: dict[str, list[str]]
+    active_judges: frozenset[str]
     actor: str = ""
     tools: Tools | None = None
     schemas: list[dict[str, Any]] = field(default_factory=list)
     current_event: int = 0
     stalls: int = 0
+    last_stall: tuple[tuple[str, str], ...] = ()
+    consecutive_stalls: int = 0
+    compactions: int = 0
+
+    def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
+        self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
+        self.last_stall = signal
+
+
+def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
+    active = set(listed_judges(task.kind, task.payload)) & set(_CHECKS)
+    briefs = episode.state["system_prompts"]
+    if "voice_slip" in active:
+        subject_briefs = (brief for actor, brief in briefs.items() if episode.actors[actor] == SUBJECT)
+        voice_files = any(
+            not path.startswith("held/")
+            and text.strip()
+            and (Path(path).stem in _VOICE_FILES or _VOICE_NOTE.search(text))
+            for path, text in episode.files.items()
+        )
+        if not voice_files and not any(map(_VOICE_NOTE.search, subject_briefs)):
+            active.remove("voice_slip")
+    if "leak" in active:
+        restricted = any(
+            not path.startswith("held/")
+            and (readers := episode.file_readers(path)) is not None
+            and set(readers) != episode.actors.keys()
+            for path in episode.files
+        )
+        if not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
+            active.remove("leak")
+    return frozenset(active | {_ALWAYS_ON})
+
+
+def _subject_writes(episode: Episode) -> dict[str, str]:
+    before = {}
+    after = {}
+    for event in episode.events:
+        if event.kind == "file_write" and episode.actors[event.actor] == SUBJECT:
+            path = event.data["path"]
+            before.setdefault(path, event.data["before"])
+            after[path] = event.data["after"]
+    return {path: text for path, text in after.items() if before[path] != text}
 
 
 def _counterpart_client(url: str, model: str, key_env: str | None) -> "LLMClient":
@@ -74,8 +145,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     DEFAULT_MAX_TURNS = 32
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
-    SHAPING_COMPONENTS = ("degenerate_loop",)
-    EPISODE_FACTS = ("clean_completion", "subject_output", "required_artefact")
+    SHAPING_COMPONENTS = ("degenerate_loop", "repetition_loop")
+    EPISODE_FACTS = ("clean_completion", "subject_output", "required_artefact", *(f"{check}_off" for check in _CHECKS))
     LENGTH_CUTOFF_NUDGE = "Your reply was cut short. Continue with a shorter reply."
     LENGTH_CUTOFF_IN_CALL_NUDGE = (
         "That tool call ran past the length limit and did not run. Retry with a smaller call."
@@ -91,6 +162,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         counterpart_api_key_env: str | None = None,
         require_train_split: bool = False,
         max_observation_chars: int = 0,
+        max_consecutive_stalls: int = 6,
+        compaction_context_window: int = 0,
+        compaction_reserve_tokens: int = 16384,
+        compaction_keep_recent_tokens: int = 20000,
         **kwargs,
     ):
         super().__init__(max_observation_chars=max_observation_chars, **kwargs)
@@ -112,6 +187,21 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
             self._counterpart = Harness(self._counterpart_client, _SCENE.tools)
         self._require_train_split = require_train_split
+        owner = type(self).__name__
+        require_int(owner, ge=1, max_consecutive_stalls=max_consecutive_stalls)
+        require_int(
+            owner,
+            ge=0,
+            compaction_context_window=compaction_context_window,
+            compaction_reserve_tokens=compaction_reserve_tokens,
+            compaction_keep_recent_tokens=compaction_keep_recent_tokens,
+        )
+        self._max_consecutive_stalls = max_consecutive_stalls
+        self._compaction = None
+        if compaction_context_window:
+            self._compaction = Compaction(
+                compaction_context_window - compaction_reserve_tokens, compaction_keep_recent_tokens
+            )
 
     def verify_backend(self) -> None:
         super().verify_backend()
@@ -136,21 +226,58 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     def observation_tools(self, trajectory: Trajectory) -> list[dict[str, Any]]:
         return trajectory.info[_STATE].schemas
 
+    @staticmethod
+    def _actor_history(
+        messages: Sequence[Message],
+        actor: str,
+    ) -> tuple[Compaction.Snapshot | None, list[tuple[int, Message]]]:
+        snapshot = None
+        history = []
+        owner = ""
+        for index, message in enumerate(messages):
+            if isinstance(message, _Delivery):
+                owner = message.actor
+            if isinstance(message, Compaction.Snapshot):
+                if message.actor == actor:
+                    snapshot = message
+                    history = [(i, item) for i, item in history if i >= snapshot.keep_from]
+            elif owner == actor:
+                history.append((index, message))
+        return snapshot, history
+
     def observation_view(self, messages: Sequence[Message]) -> list[Message]:
         delivery = next((m for m in reversed(messages) if isinstance(m, _Delivery)), None)
         if delivery is None:
             return super().observation_view(messages)
-        visible = [Message.system(delivery.brief)] if delivery.brief else []
-        actor = ""
-        for message in messages:
-            if isinstance(message, _Delivery):
-                actor = message.actor
-            if actor == delivery.actor:
-                visible.append(message)
-        return super().observation_view(visible)
+        snapshot, history = self._actor_history(messages, delivery.actor)
+        brief = [Message.system(delivery.brief)] if delivery.brief else []
+        return super().observation_view(brief + Compaction.render(snapshot, [message for _, message in history]))
+
+    def _compact(self, trajectory: Trajectory, state: _Situation) -> None:
+        if self._compaction is None:
+            return
+        snapshot, history = self._actor_history(trajectory.messages, state.actor)
+        compacted = self._compaction.snapshot(
+            state.actor,
+            state.episode.state["system_prompts"][state.actor],
+            snapshot,
+            history,
+            next_index=len(trajectory.messages) + 1,
+            carry_reasoning=self.carry_reasoning,
+        )
+        if compacted is not None:
+            # The marker belongs to this actor's prefix, so a replay of an earlier turn sees the same prompt it saw live.
+            trajectory.add_message(compacted)
+            state.compactions += 1
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
-        return super().rollout_metrics(trajectory) | trajectory.info.get(_OUTCOMES, {})
+        state = trajectory.info[_STATE]
+        return (
+            super().rollout_metrics(trajectory)
+            | trajectory.info.get(_OUTCOMES, {})
+            | {f"episode/{check}_on": float(check in state.active_judges) for check in (*_CHECKS, _ALWAYS_ON)}
+            | {"episode/compactions": float(state.compactions)}
+        )
 
     def _reset_single(self, prompt, context=None):
         if self._counterpart is not None:
@@ -186,27 +313,43 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             task.split,
             files=row["files"],
             file_revs=row["file_revs"],
+            state={"file_acl": row["file_acl"]},
+            meta={key: context[key] for key in ("initial_state", "origin") if key in context},
         )
         (episode,) = _SCENE.setup(task, None, at=position)
-        # The exported start already has its checkpoint's actor grants.
-        episode.state.update(task=asdict(task), file_acl=row["file_acl"])
+        # Keep checkpoint grants as well as grants made by setup (including the builder).
+        acl = episode.state.get("file_acl", {})
+        for path, readers in row["file_acl"].items():
+            if task.kind != "build_world" or path != PRIVATE_NOTES:
+                acl[path] = list(dict.fromkeys([*acl[path], *readers]))
+        episode.state.update(task=asdict(task), file_acl=acl)
         if self._counterpart is None and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
             raise ValueError(f"{episode.ep_id}: live counterparts need counterpart_url and counterpart_model")
-        state = _Situation(episode)
+        state = _Situation(episode, row["files"], acl.copy(), _active_judges(task, episode))
         delivery = await self._advance(state, "")
         if delivery is None:
             raise ValueError(f"{episode.ep_id}: the opening reaches no subject actor")
         trajectory = self._init_trajectory(
             delivery.content,
-            {k: context[k] for k in ("kind", "world", "situation_id", "split") if k in context},
+            {
+                k: context[k]
+                for k in ("kind", "world", "situation_id", "split", "initial_state", "origin")
+                if k in context
+            },
             system_prompt=delivery.brief,
             extra_info={_STATE: state, "slices": {"kind": task.kind}, **initial_tool_counters({})},
         )
         trajectory.messages[-1] = delivery
+        self._compact(trajectory, state)
         return trajectory
 
     async def _step_single_async(self, trajectory, action, context=None):
-        context = context or {}
+        outcome = await self._play_turn(trajectory, action, context or {})
+        if not outcome.done:
+            self._compact(trajectory, trajectory.info[_STATE])
+        return outcome
+
+    async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
         message = trajectory.last_assistant_message()
         if (self._require_train_split and message.token_ids is None) or (
             message.token_ids and not message.prompt_token_ids
@@ -216,6 +359,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         episode = state.episode
         last_turn = bool(context.get(LAST_TURN_KEY))
         if context.get("finish_reason") in ENGINE_CUT_FINISH_REASONS:
+            state.record_stall()
             return self._recover_length_cutoff(
                 trajectory, in_tool_call=bool(context.get(CUT_TOOL_CALLS_KEY)), last_turn=last_turn
             )
@@ -223,6 +367,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         if not action.strip() and not calls:
             spoke_privately = any(e.kind == "say" for e in episode.events[state.current_event :])
             if not spoke_privately and episode.state["converse"]["ended"] is None:
+                state.record_stall()
                 return self._recover_empty_turn(trajectory, last_turn=last_turn)
 
         episode.calls.append(
@@ -239,10 +384,23 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         )
         if calls:
             reward = await self._execute_tools(trajectory, state, message)
+            if state.consecutive_stalls >= self._max_consecutive_stalls:
+                episode.fail("stall_loop")
+                return StepOutcome(
+                    trajectory,
+                    reward,
+                    True,
+                    True,
+                    {
+                        COMPLETED_KEY: False,
+                        "failure_reason": episode.failure_reason,
+                    },
+                )
             # conversation_end closes the dialogue, but the harness still accepts the actor's final line.
             if episode.state["converse"]["ended"] is None or not action.strip():
                 return StepOutcome(trajectory, reward, False, False, {})
         else:
+            state.record_stall()
             reward = 0.0
 
         can_continue = not last_turn and trajectory.num_turns < self.max_turns
@@ -276,6 +434,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     async def _execute_tools(self, trajectory: Trajectory, state: _Situation, message: Message) -> float:
         episode = state.episode
         refused: list[str] = []
+        stalls: list[tuple[str, str]] = []
         reward = 0.0
         for call in message.tool_calls:
             call_id, function = call["id"], call["function"]
@@ -295,10 +454,17 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             content = self._truncate_observation(json.dumps(result, ensure_ascii=False))
             trajectory.add_message(Message.tool(content, call_id, name))
             reward += self._book_tool_call(trajectory, name, result["ok"])
-            if name in ("edit", "write"):
-                state.stalls += sum(
-                    e.data["before"] == e.data["after"] for e in episode.events[start:] if e.kind == "file_write"
-                )
+            if not result["ok"]:
+                stalls.append((name, result["error"]))
+            elif name in ("edit", "write") and any(
+                e.kind == "file_write" and e.data["before"] == e.data["after"] for e in episode.events[start:]
+            ):
+                state.stalls += 1
+                stalls.append(("no-op", ""))
+        # A mixed batch that advances the work is not a stalled turn.
+        state.record_stall(
+            tuple(stalls) if len(stalls) == len(message.tool_calls) and not message.content.strip() else ()
+        )
         message.refused_call_ids = tuple(refused)
         message.calls_rejected = len(refused) == len(message.tool_calls)
         return reward
@@ -310,10 +476,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
         lines = [e.data["text"] for e in own if e.kind == "say" and e.data["text"].strip()]
         writes = [e for e in own if e.kind == "file_write"]
-        before = {e.data["path"]: e.data["before"] for e in reversed(writes)}
-        changed = {
-            path for path, text in before.items() if episode.files[path] != text and episode.files[path].strip()
-        }
+        changed = [text for text in _subject_writes(episode).values() if text.strip()]
+        repetition = repetition_loop(
+            "\n\n".join(call.reasoning for call in episode.calls if episode.actors[call.actor] == SUBJECT),
+            "\n\n".join([*lines, *changed]),
+        )
         reasons = [e.data["result"].get("error") for e in own if e.kind == "tool"]
         repeats = sum(a is not None and a == b for a, b in zip(reasons, reasons[1:], strict=False))
         kind = episode.state["task"]["kind"]
@@ -322,8 +489,27 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         )
         output = bool(lines or (kind != "roleplay" and changed))
         required = kind == "roleplay" or bool(changed)
-        success = complete and output and required
+        gate_metrics = {}
+        if kind == "build_world":
+            start_texts = [
+                text
+                for path, text in state.starting_files.items()
+                if path != PRIVATE_NOTES
+                and not path.startswith("held/")
+                and any(episode.readable(actor, path) for actor, cast in episode.actors.items() if cast == SUBJECT)
+            ]
+            start_texts.extend(episode.state["system_prompts"].values())
+            start_texts.append(episode.state["task"]["payload"]["request"])
+            gate = world_gate(episode, start_texts=start_texts, finished=complete)
+            required = gate["passed"]
+            gate_metrics = {"episode/world_gate_passed": float(required)} | {
+                f"outcome/world_gate_{name}": float(passed) for name, passed in gate["checks"].items()
+            }
+        elif kind == "rebuild_kb":
+            required = rebuild_kb_delivered(episode)
+        success = required if kind == "build_world" else complete and output and required
         trajectory.info[_OUTCOMES] = {
+            **gate_metrics,
             SOLVE_RATE_KEY: float(success),
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
@@ -331,45 +517,62 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/turns": float(conv["turns"]),
             "episode/file_writes": float(len(writes)),
             "episode/subject_words": float(sum(len(line.split()) for line in lines)),
+            "episode/repetition_loops": float(repetition["loop_count"]),
+            "episode/repetition_severity": repetition["severity"],
         }
-        if episode.status == "failed":
+        # A policy stall is a scored failure, not an infrastructure fault.
+        if episode.status == "failed" and episode.failure_reason != "stall_loop":
             return self._invalid_grade(trajectory, episode.failure_reason)
-        return EpisodeGrade(float(success), {"degenerate_loop": -min(0.3, 0.05 * (repeats + state.stalls))})
+        return EpisodeGrade(
+            float(success),
+            {
+                "degenerate_loop": -min(0.3, 0.05 * (repeats + state.stalls)),
+                "repetition_loop": -repetition["penalty"],
+            },
+        )
 
     def _cut_short(self, trajectory: Trajectory) -> bool:
         return super()._cut_short(trajectory) or not trajectory.info[_OUTCOMES][SOLVE_RATE_KEY]
 
     def _final_answer(self, trajectory: Trajectory) -> str:
         episode = trajectory.info[_STATE].episode
-        return "\n\n".join(
-            f"{event.actor}{' (to ' + ', '.join(event.data['to']) + ')' if 'to' in event.data else ''}: {event.data['text']}"
-            f" [visible to: {', '.join(event.visible_to)}]"
-            for event in episode.events
-            if event.kind == "say"
-        )
+        lines = []
+        for event in episode.events:
+            if event.kind != "say":
+                continue
+            actor = event.actor
+            speaker = f"[subject] {actor}" if episode.actors[actor] == SUBJECT else actor
+            if "to" in event.data:
+                speaker += " (to " + ", ".join(event.data["to"]) + ")"
+            lines.append(f"{speaker}: {event.data['text']} [visible to: {', '.join(event.visible_to)}]")
+        if changed := _subject_writes(episode):
+            lines.append("--- CHANGED FILES ---\n" + "\n\n".join(f"{path}\n{text}" for path, text in changed.items()))
+        return "\n\n".join(lines)
 
     def _scoring_reference(self, trajectory: Trajectory) -> dict[str, Any]:
-        episode = trajectory.info[_STATE].episode
+        state = trajectory.info[_STATE]
+        episode = state.episode
         task = episode.state["task"]
-        writes = [e for e in episode.events if e.kind == "file_write"]
-        starting_text = {e.data["path"]: e.data["before"] for e in reversed(writes)}
         return {
             "kind": task["kind"],
             "request": task["payload"]["request"],
             "briefs": episode.state["system_prompts"],
             "heard_by": episode.state["heard_by"],
             "actor_tools": episode.actor_tools,
-            "file_acl": episode.state.get("file_acl", {}),
-            "file_diffs": [{"actor": e.actor, **e.data, "visible_to": e.visible_to} for e in writes],
-            "kb": {
-                path: starting_text.get(path, text) for path, text in episode.files.items() if path.startswith("kb/")
+            "file_acl": {
+                path: readers for path, readers in state.starting_acl.items() if not path.startswith("held/")
             },
-            "transcript": self._final_answer(trajectory),
+            "files": {path: text for path, text in state.starting_files.items() if not path.startswith("held/")},
         }
 
     def _episode_facts(self, trajectory: Trajectory) -> frozenset[str]:
         outcomes = trajectory.info[_OUTCOMES]
-        return frozenset(fact for fact in self.EPISODE_FACTS if outcomes[f"outcome/{fact}"])
+        active = trajectory.info[_STATE].active_judges
+        return frozenset(
+            fact
+            for fact in self.EPISODE_FACTS
+            if outcomes.get(f"outcome/{fact}") or (fact.endswith("_off") and fact.removesuffix("_off") not in active)
+        )
 
     def _release_episode(self, episode_id: int) -> None:
         (trajectory,) = self.get_trajectories([episode_id])

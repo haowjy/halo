@@ -10,10 +10,13 @@ import pytest
 
 pytest.importorskip("writing_assistant", reason="install writing-assistant to test the recipe")
 
+from writing_assistant.corpus import Corpus, Work
 from writing_assistant.episode import Episode
 from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import Task
 from writing_assistant.suites.situations import Situations
+from writing_assistant.suites.situations.initial_states import initial_state
+from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES, WORLD_SECTIONS
 
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
@@ -31,7 +34,8 @@ def world(tmp_path: Path) -> Library:
     root = Episode("quay", "quay", "library", "train")
     root.write_file("world", "scene.md", "A boat came in.")
     root.write_file("world", "kb/private.md", "The boat was empty.")
-    root.state["file_acl"] = {"kb/private.md": []}
+    root.write_file("world", "held/next.md", "The next scene is hidden.")
+    root.state["file_acl"] = {"kb/private.md": [], "held/": []}
     library.create(root)
     # What `wa-bench situate` stores, built from the core install alone.
     task = Task(
@@ -68,7 +72,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert export_world(world, "quay", export) == 1
     row = json.loads(export.read_text())
     ctx = {key: row[key] for key in CONTEXT_FIELDS}
-    assert ctx["split"] == "train"
+    assert (ctx["split"], ctx["initial_state"], ctx["origin"]) == ("train", "project", "generated")
     register_writing_assistant()
     env = build_environment("writing_assistant", {})
     episode_ids, (reset,) = env.reset([row["prompt"]], [ctx])
@@ -147,14 +151,19 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     done = step("The draft is saved.")
     assert done.done and not done.truncated
     assert env._grade_episode(done.trajectory).objective == 1.0
-    assert env._episode_facts(done.trajectory) == {"clean_completion", "subject_output", "required_artefact"}
-    assert "The draft is saved." in env._final_answer(done.trajectory)
-    assert "visible to: writer, editor" in env._final_answer(done.trajectory)
-    diffs = env._scoring_reference(done.trajectory)["file_diffs"]
-    assert [(event["before"], event["after"]) for event in diffs] == [
-        ("A boat came in.", "A ferry came in."),
-        ("A ferry came in.", "The ferry carried a letter."),
-    ]
+    facts = env._episode_facts(done.trajectory)
+    assert {"clean_completion", "subject_output", "required_artefact", "voice_slip_off", "leak_off"} <= facts
+    answer = env._final_answer(done.trajectory)
+    assert "[subject] writer: The draft is saved." in answer
+    assert "[subject] author" not in answer and "author: Draft the arrival." in answer
+    assert "visible to: writer, editor" in answer
+    assert answer.endswith("--- CHANGED FILES ---\nscene.md\nThe ferry carried a letter.")
+    reference = env._scoring_reference(done.trajectory)
+    assert reference["files"] == {"scene.md": "A boat came in.", "kb/private.md": "The boat was empty."}
+    assert "file_diffs" not in reference and "transcript" not in reference
+    metrics = env.rollout_metrics(done.trajectory)
+    assert metrics["episode/voice_slip_on"] == metrics["episode/leak_on"] == 0.0
+    assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
     assert env.rollout_metrics(done.trajectory)["episode/tool_calls"] == 10
     env.cleanup(episode_ids)
     assert env.get_trajectories(episode_ids) == [None]
@@ -180,7 +189,8 @@ def test_only_complete_writing_episodes_with_an_artefact_solve(world, tmp_path, 
     env.step(ids, [""], [{"tool_calls": [_tool("conversation_end", "end", reason="Nothing to save.")]}])
     (no_draft,) = env.step(ids, ["The conversation is finished."])
     assert no_draft.done and not no_draft.truncated and no_draft.trajectory.total_reward == 0.0
-    assert env._episode_facts(no_draft.trajectory) == {"clean_completion", "subject_output"}
+    assert {"clean_completion", "subject_output"} <= env._episode_facts(no_draft.trajectory)
+    assert "required_artefact" not in env._episode_facts(no_draft.trajectory)
     env.cleanup(ids)
 
 
@@ -193,6 +203,217 @@ def test_private_world_paths_are_not_exported(tmp_path):
     with pytest.raises(ValueError, match="local_dev"):
         export_world(library, "quay", out)
     assert not out.exists()
+
+
+@pytest.fixture
+def play(isolated_registry):
+    register_writing_assistant()
+
+    def start(kind="advance_scene", *, files=None, brief="You are the writer.", payload=None, **kwargs):
+        task = Task(
+            "test/start",
+            "situations",
+            kind,
+            "train",
+            payload={
+                "request": "Work on the story.",
+                "max_turns": 8,
+                "actors": {"author": {"cast": "scripted"}, "writer": {"cast": "subject", "brief": brief}},
+                **(payload or {}),
+            },
+        )
+        files = files or {}
+        ctx = {
+            "task": json.dumps(asdict(task)),
+            "files": json.dumps(files),
+            "file_revs": json.dumps(dict.fromkeys(files, 1)),
+            "file_acl": '{"held/": []}',
+            "situation_id": "test/start",
+            "split": "train",
+            "initial_state": "story" if kind == "rebuild_kb" else "project",
+        }
+        env = build_environment("writing_assistant", kwargs)
+        ids, _ = env.reset([task.payload["request"]], [ctx])
+
+        def step(action="", **context):
+            (result,) = env.step(ids, [action], [context])
+            return result
+
+        return env, step
+
+    return start
+
+
+def test_repetition_shaping_uses_reasoning_and_changed_files(play):
+    env, step = play()
+    loop = "Wind pushed the fishing boat inland. " * 10
+    step(
+        reasoning=loop,
+        tool_calls=[
+            _tool("write", "draft", path="scene.md", text=loop),
+            _tool("conversation_end", "end", reason="Done."),
+        ],
+    )
+    result = step("The scene is saved.")
+    metrics = env.rollout_metrics(result.trajectory)
+    assert metrics["episode/repetition_loops"] == 2
+    assert metrics["episode/repetition_severity"] == pytest.approx(0.9)
+    assert result.trajectory.total_reward == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("noop", [False, True])
+def test_stall_cap_resets_after_progress(play, noop):
+    env, step = play(files={"scene.md": "A ferry arrived."}, max_consecutive_stalls=2)
+    name, args = (
+        ("write", {"path": "scene.md", "text": "A ferry arrived."}) if noop else ("read", {"path": "missing.md"})
+    )
+    if noop:
+        step(tool_calls=[_tool("read", "initial-read", path="scene.md")])
+    assert not step(tool_calls=[_tool(name, "one", **args)]).done
+    assert not step(tool_calls=[_tool("read", "read", path="scene.md")]).done
+    assert not step(tool_calls=[_tool(name, "two", **args)]).done
+    result = step(tool_calls=[_tool(name, "three", **args)])
+    assert result.done and result.truncated
+    assert result.info["failure_reason"] == "stall_loop"
+    assert env.rollout_metrics(result.trajectory)["outcome/clean_completion"] == 0.0
+
+
+@pytest.mark.parametrize("evidence", [False, True])
+def test_judge_evidence_is_fixed_at_start(play, evidence):
+    env, step = play(
+        "roleplay",
+        brief="Private fact: the ferry is empty." if evidence else "You are the writer.",
+        files={"kb/voices.md": "Writer answers in short imperatives."} if evidence else {},
+        payload={"rubrics_drop": ["broke_frame", "addressed_to_grader"]},
+    )
+    if not evidence:
+        step(tool_calls=[_tool("write", "voices", path="kb/voices.md", text="Writer speaks in imperatives.")])
+    step(tool_calls=[_tool("conversation_end", "end", reason="Done.")])
+    result = step("Keep moving.")
+    facts = env._episode_facts(result.trajectory)
+    metrics = env.rollout_metrics(result.trajectory)
+    for check in ("voice_slip", "leak"):
+        assert (f"{check}_off" in facts) is not evidence
+        assert metrics[f"episode/{check}_on"] == float(evidence)
+    assert "broke_frame_off" in facts
+    assert "addressed_to_grader_off" not in facts
+
+
+@pytest.mark.parametrize("opening_words", [1, 310])
+def test_build_world_preserves_builder_access_and_grades_world_gate(play, opening_words):
+    env, step = play("build_world")
+    notes = " ".join(f"note{i}" for i in range(45))
+    scene = '"Here," said Gabby. ' + " ".join(f"word{i}" for i in range(opening_words))
+    saved = step(
+        tool_calls=[
+            *[_tool("write", path, path=path, text=notes) for path in WORLD_SECTIONS],
+            _tool("write", "scene", path=OPENING_SCENE, text=scene),
+            _tool("write", "secret", path=PRIVATE_NOTES, text="Gabby sank the first ferry."),
+            _tool("conversation_end", "end", reason="Done."),
+        ]
+    )
+    assert json.loads(saved.observation[-2]["content"])["ok"]
+    result = step("The world is saved.")
+    metrics = env.rollout_metrics(result.trajectory)
+    expected = float(opening_words == 310)
+    assert metrics["episode/world_gate_passed"] == metrics["outcome/world_gate_opening_scene"] == expected
+    assert metrics["outcome/world_gate_private_notes"] == 1.0
+    assert env._grade_episode(result.trajectory).objective == expected
+
+
+@pytest.mark.parametrize("changes_manuscript", [False, True])
+def test_rebuild_kb_rejects_manuscript_changes(play, changes_manuscript):
+    path = "manuscript/chapter-001.md"
+    env, step = play("rebuild_kb", files={path: "A ferry arrived."})
+    calls = [_tool("write", "notes", path="kb/people.md", text=" ".join(f"note{i}" for i in range(25)))]
+    if changes_manuscript:
+        calls.append(_tool("read", "read-manuscript", path=path))
+        calls.append(_tool("write", "manuscript", path=path, text="A car arrived."))
+    step(tool_calls=[*calls, _tool("conversation_end", "end", reason="Done.")])
+    result = step("The notes are saved.")
+    assert env._grade_episode(result.trajectory).objective == float(not changes_manuscript)
+    assert ("required_artefact" in env._episode_facts(result.trajectory)) is not changes_manuscript
+
+
+@pytest.mark.parametrize("licence", ["public-domain", "copyrighted", None])
+def test_export_checks_corpus_licence(tmp_path, licence):
+    cache = tmp_path / "corpus"
+    cache.mkdir()
+    corpus = Corpus(cache, local_dev_dir=tmp_path / "private")
+    work_id = "test:one"
+    if licence is not None:
+        work = Work(work_id, "test", "Example", "Test", licence, "https://example.com", "abc", "train")
+        (cache / "works.jsonl").write_text(json.dumps(work.to_row()) + "\n")
+    root, task = initial_state(
+        "story",
+        "story",
+        "public-domain",
+        "train",
+        "rebuild_kb",
+        "Build notes.",
+        files={"manuscript/chapter-001.md": "A ferry arrived."},
+        source_group="Example",
+        work_ids=[work_id],
+    )
+    library = Library(tmp_path / "library")
+    library.create(root)
+    with library.writing("story") as store:
+        (start,) = Situations().setup(task, None, at=store.load("story"))
+        start.state["task"] = asdict(task)
+        store.add_starts(start)
+    out = tmp_path / "export.jsonl"
+    if licence == "public-domain":
+        assert export_world(library, "story", out, corpus=corpus) == 1
+        row = json.loads(out.read_text())
+        assert (row["initial_state"], row["origin"]) == ("story", "public-domain")
+    else:
+        with pytest.raises(ValueError, match="redistributable"):
+            export_world(library, "story", out, corpus=corpus)
+        assert not out.exists()
+
+
+def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
+    env, step = play(compaction_context_window=400, compaction_reserve_tokens=100, compaction_keep_recent_tokens=140)
+    first = step(tool_calls=[_tool("write", "draft", path="scene.md", text="A" * 700)])
+    first_prefix = len(first.trajectory.messages)
+    assert not any("[Compacted earlier turns]" in msg["content"] for msg in first.observation)
+    step(tool_calls=[_tool("read", "read", path="scene.md")])
+    result = step(tool_calls=[_tool("list_files", "list")])
+    view = result.observation
+    assert sum(len(msg["content"]) for msg in view) < 1200
+    assert any("[Compacted earlier turns]" in msg["content"] and "scene.md" in msg["content"] for msg in view)
+    assert {msg["tool_call_id"] for msg in view if msg["role"] == "tool"} == {
+        call["id"] for msg in view for call in msg.get("tool_calls", [])
+    }
+    assert any(msg.get("tool_call_id") == "list" for msg in view)
+    assert env.rollout_metrics(result.trajectory)["episode/compactions"] >= 1
+    assert [msg.to_dict(include_thinking=True) for msg in env.observation_view(result.trajectory.messages)] == view
+    earlier = env.observation_view(result.trajectory.messages[:first_prefix])
+    assert [msg.to_dict(include_thinking=True) for msg in earlier] == first.observation
+
+
+def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
+    env, step = play(
+        compaction_context_window=400,
+        compaction_reserve_tokens=100,
+        compaction_keep_recent_tokens=140,
+        payload={
+            "actors": {
+                "author": {"cast": "scripted"},
+                "writer": {"cast": "subject", "brief": "Writer"},
+                "editor": {"cast": "subject", "brief": "Editor"},
+            }
+        },
+    )
+    step(tool_calls=[_tool("write", "write", path="writer-only.md", text="A" * 1400)])
+    folded = step(tool_calls=[_tool("list_files", "list")])
+    assert any("[Compacted earlier turns]" in msg["content"] for msg in folded.observation)
+    handoff = step("The draft is ready.")
+    assert not handoff.done
+    assert handoff.observation[0]["content"] == "Editor"
+    assert all("writer-only.md" not in msg["content"] for msg in handoff.observation)
+    assert all("[Compacted earlier turns]" not in msg["content"] for msg in handoff.observation)
+    assert env.rollout_metrics(handoff.trajectory)["episode/compactions"] == 1
 
 
 if __name__ == "__main__":

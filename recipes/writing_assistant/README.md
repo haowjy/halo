@@ -2,7 +2,7 @@
 
 Run from the Halo checkout inside the Halo image, with a checkout of
 `writing-assistant` mounted in the image. Install it into the image's Python
-environment for this run, not into Halo's dependency files. Ray workers must
+environment for this run. Leave Halo's dependency files alone. Ray workers must
 be able to import both checkouts. Install the core package without extras: it
 needs only `pydantic` and `regex`, leaves the image's MCP and OpenAI SDKs at
 Halo's pins and adds no `uv pip check` errors. The recipe's CPU tests use this
@@ -17,9 +17,11 @@ python -m recipes.writing_assistant.dataset --world alder-quay --out /tmp/alder-
 ```
 
 Set `WA_LIBRARY` or pass `--library` if the library is mounted somewhere other
-than `/cold/writing-assistant/library`. The exporter uses situation starts, not
-rollouts, and refuses `local_dev` worlds and paths. Keep exports outside the
-checkout. The task, files, revisions and ACL columns contain JSON strings:
+than `/cold/writing-assistant/library`. The exporter writes only situation
+starts and refuses `local_dev` worlds and paths. A corpus-backed start
+requires known, redistributable work IDs; use `--corpus` to point at a different
+corpus index. Keep exports outside the checkout. The task, files, revisions
+and ACL columns contain JSON strings:
 this keeps Arrow from adding null keys for actors or paths from other rows.
 
 Evaluate on the `dev` world Alder Quay. Use the model's tool and reasoning
@@ -30,7 +32,7 @@ parsers. A local endpoint without authentication can take a dummy
 python -m recipes.writing_assistant.eval --env_type writing_assistant \
   --dataset /tmp/alder-quay-halo.jsonl --base_url http://localhost:8000/v1 \
   --model google/gemma-4-26B-A4B-it --api_key unused --group_by kind --id_field situation_id \
-  --context_fields task files file_revs file_acl kind world situation_id split
+  --context_fields task files file_revs file_acl kind world situation_id split initial_state origin
 ```
 
 Export a `train` world to `/tmp/writing-assistant-train.jsonl` or point the
@@ -50,11 +52,14 @@ torchrun --nproc_per_node=4 --module recipes.writing_assistant.train \
   recipes/writing_assistant/grpo-gemma4.yaml
 ```
 
-By default the recipe pays for completing the task and charges repeated tool
-errors or rewrites that leave a file unchanged. Uncomment the single `judge`
-term to score all three writing criteria in one request on each eligible
-episode and log each under `judge/writing/<criterion>`. The request contains the transcript, reasoning, character briefs,
-file changes, KB files, and visibility boundaries; use a trusted endpoint.
+The environment pays for clean completion with the requested artefact. It
+charges text repetition, repeated tool errors, and no-op writes. Six
+consecutive stalled turns end the episode by default. In the Gemma recipe,
+uncomment the `judge` term to score all three writing criteria in one request
+on each eligible episode and log each under `judge/writing/<criterion>`.
+The request contains the transcript, reasoning, character briefs, file
+changes, starting files and visibility boundaries; use a trusted endpoint.
+
 Scripted counterparts come from the situation. For other cast names, supply
 `counterpart_url` and `counterpart_model` (and, if needed, the name of the
 key variable in `counterpart_api_key_env`). A live counterpart runs on
@@ -79,9 +84,14 @@ Rank-32 LoRA trains the text tower's 96 q/k/v/o projections. The attention gate,
 experts, routers, loop controllers, and vision tower stay frozen. At EP1 the
 loader decodes the release's quantized experts to BF16; budget memory for
 the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
-and 24,576 per episode. It has not run end to end on a GPU.
+and 24,576 per episode. It prefetches one rollout round. When an actor's
+history exceeds an estimated 24,576 input tokens, the environment summarizes
+older turns and keeps up to 12,000 recent tokens, without splitting tool
+calls from their replies. This recipe has not run end to end on a GPU.
 
 Only the environment reward is active. Enable the commented `canon` and
-`delivery` terms after setting a trusted judge endpoint and wiring the episode
-facts that switch off individual checks. Halo probes the endpoint even if
-the term's weight is zero.
+`delivery` terms after setting a trusted judge endpoint. Checks switch off
+based only on the situation's catalog and starting evidence.
+The judge sees the starting files (except `held/`), actor briefs and access
+rules, and the transcript with subject lines marked and changed file text
+appended. Halo probes the endpoint even if the term's weight is zero.
