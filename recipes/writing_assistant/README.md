@@ -5,7 +5,7 @@ Run from the Halo checkout inside the Halo image, with a checkout of
 environment for this run, not into Halo's dependency files. Ray workers must
 be able to import both checkouts. Install the core package without extras: it
 needs only `pydantic` and `regex`, leaves the image's MCP and OpenAI SDKs at
-Halo's pins, and `uv pip check` stays clean. The recipe's CPU tests use this
+Halo's pins and adds no `uv pip check` errors. The recipe's CPU tests use this
 setup; it has not been validated for a GPU rerun.
 
 ```bash
@@ -61,3 +61,27 @@ key variable in `counterpart_api_key_env`). A live counterpart runs on
 writing-assistant's PydanticAI harness, so it needs the `bench` extra
 (`-e "$WA_CHECKOUT[bench]"`), which upgrades the image's MCP and OpenAI SDKs
 beyond Halo's pins: use a disposable image for that.
+
+## Inkling-2-Mini
+
+Use the same train export with [`grpo-inkling2-mini.yaml`](grpo-inkling2-mini.yaml). Start the Transformers
+rollout server on a separate GPU using the command at the top of the recipe.
+Run both processes from this checkout in the public Hopper 1.3.0 image.
+They must load the same checkpoint snapshot and share `rollout_adapter_dir`
+at the same absolute path for adapter updates.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m recipes.writing_assistant.train \
+  recipes/writing_assistant/grpo-inkling2-mini.yaml
+```
+
+Rank-32 LoRA trains the text tower's 96 q/k/v/o projections. The attention gate,
+experts, routers, loop controllers, and vision tower stay frozen. At EP1 the
+loader decodes the release's quantized experts to BF16; budget memory for
+the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
+and 24,576 per episode. It has not run end to end on a GPU.
+
+Only the environment reward is active. Enable the commented `canon` and
+`delivery` terms after setting a trusted judge endpoint and wiring the episode
+facts that switch off individual checks. Halo probes the endpoint even if
+the term's weight is zero.
