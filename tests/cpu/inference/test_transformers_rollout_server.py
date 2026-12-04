@@ -3,16 +3,18 @@
 import json
 import math
 import socket
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
-from threading import Barrier, Thread
+from queue import Queue
+from threading import Barrier, Condition, Event, Thread
 from time import monotonic, sleep
 
 import httpx
 import pytest
 import torch
 import uvicorn
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
@@ -24,6 +26,9 @@ from transformers import AutoModelForImageTextToText, PreTrainedTokenizerFast
 from halo.models.attention import selection
 from scripts.inference import transformers_rollout_server
 from scripts.inference.transformers_rollout_server import (
+    ChatRequest,
+    Generation,
+    LoadAdapterRequest,
     ServerSettings,
     build_app,
     load_server,
@@ -280,6 +285,88 @@ def test_concurrent_chat_batches_match_unpadded_forwards(checkpoint, tmp_path, m
             server.should_exit = True
             thread.join(timeout=10)
             assert not thread.is_alive()
+
+
+def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
+    path, model = checkpoint
+    adapter_path = tmp_path / "adapter"
+    _save_adapter(model, adapter_path)
+    rollout = load_server(
+        ServerSettings(
+            model=str(path),
+            served_model_name="mini",
+            dtype="float32",
+            device="cpu",
+            max_batch_size=3,
+            batch_wait_ms=10,
+        )
+    )
+    rollout.load_adapter(LoadAdapterRequest(lora_name="policy", lora_path=str(adapter_path)))
+
+    admitted = Queue()
+    decoding, release_decode = Event(), Event()
+    batches = []
+
+    class AdmissionSignal(Condition):
+        def __exit__(self, *exc):
+            super().__exit__(*exc)
+            admitted.put(None)
+
+    def generate(model, rows):
+        prompts = [row.prompt for row in rows]
+        batches.append(prompts)
+        if len(batches) == 1:
+            decoding.set()
+            assert release_decode.wait(timeout=5)
+        return [Generation(ids, "length", [-1.0] * len(ids), []) for ids in prompts]
+
+    def submit(adapter, prompt):
+        result = Future()
+        request = ChatRequest(model=adapter, messages=[{"role": "user", "content": prompt}], return_token_ids=True)
+
+        def chat():
+            try:
+                result.set_result(rollout.chat(request)["choices"][0]["token_ids"])
+            except Exception as exc:
+                result.set_exception(exc)
+
+        Thread(target=chat, daemon=True).start()
+        return result
+
+    monkeypatch.setattr(rollout, "_batch_ready", AdmissionSignal())
+    monkeypatch.setattr(rollout, "_generate", generate)
+    initial = submit("mini", "The")
+    arrivals = [
+        ("policy", "capital"),
+        ("missing", "of"),
+        ("mini", "France"),
+        ("missing", "is"),
+        ("policy", "Paris"),
+        ("policy", "The capital"),
+    ]
+    try:
+        assert decoding.wait(timeout=5)
+        admitted.get(timeout=5)
+        requests = []
+        for adapter, prompt in arrivals:
+            requests.append(submit(adapter, prompt))
+            # Give each admitted request more than a full admission window before the next arrives.
+            admitted.get(timeout=5)
+            sleep(0.03)
+    finally:
+        release_decode.set()
+
+    assert initial.result(timeout=5) == [2]
+    for (adapter, prompt), request in zip(arrivals, requests, strict=True):
+        if adapter == "missing":
+            with pytest.raises(HTTPException, match="Unknown model 'missing'") as error:
+                request.result(timeout=5)
+            assert error.value.status_code == 404
+        else:
+            assert request.result(timeout=5) == rollout.tokenize(prompt)
+
+    assert batches == [[[2]], [[3], [7], [2, 3]], [[5]]]
+    assert submit("mini", "is").result(timeout=5) == [6]
 
 
 def test_inkling_loop_rollout_and_adapter_parity(rollout, tmp_path):

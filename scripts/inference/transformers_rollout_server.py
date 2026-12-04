@@ -6,11 +6,12 @@ import argparse
 import json
 import logging
 import re
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from threading import TIMEOUT_MAX, Condition, Lock
 from typing import Any, Literal
@@ -161,12 +162,6 @@ class DecodeRow:
     prompt: list[int]
     request: SamplingRequest
     top_logprobs: int | None
-
-
-@dataclass(slots=True)
-class ChatBatch:
-    rows: list[DecodeRow] = field(default_factory=list)
-    result: Future[list[Generation]] = field(default_factory=Future)
 
 
 class RolloutSampler(LogitsProcessor):
@@ -351,7 +346,8 @@ class RolloutServer:
         self._lock = Lock()
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
-        self._collecting: dict[str, ChatBatch] = {}
+        self._pending: defaultdict[str, deque[tuple[DecodeRow, Future[Generation]]]] = defaultdict(deque)
+        self._batch_running = False
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
         num_embeddings = model.get_input_embeddings().num_embeddings
@@ -578,30 +574,58 @@ class RolloutServer:
             with self._using_model(name) as model:
                 return self._generate(model, [row])[0]
 
+        result: Future[Generation] = Future()
         with self._batch_ready:
-            batch = self._collecting.get(name)
-            leader = batch is None
+            self._pending[name].append((row, result))
+            self._batch_ready.notify()
+            leader = not self._batch_running
             if leader:
-                batch = self._collecting[name] = ChatBatch()
-            index = len(batch.rows)
-            batch.rows.append(row)
-            if len(batch.rows) == size:
-                del self._collecting[name]
-                self._batch_ready.notify_all()
-            if leader and not self._batch_ready.wait_for(
-                lambda: len(batch.rows) == size, timeout=self.settings.batch_wait_ms / 1000
-            ):
-                del self._collecting[name]
-
+                self._batch_running = True
         if leader:
-            try:
-                with self._using_model(name) as model:
-                    results = self._generate(model, batch.rows)
-            except BaseException as exc:
-                batch.result.set_exception(exc)
-            else:
-                batch.result.set_result(results)
-        return batch.result.result()[index]
+            self._drain_chat_batches()
+        return result.result()
+
+    def _drain_chat_batches(self) -> None:
+        size = self.settings.max_batch_size
+        wait = self.settings.batch_wait_ms / 1000
+        batch: list[tuple[DecodeRow, Future[Generation]]] = []
+        try:
+            while True:
+                with self._batch_ready:
+                    if not self._pending:
+                        # Release leadership atomically with observing an empty queue.
+                        self._batch_running = False
+                        return
+                    target = next(iter(self._pending))
+                    queue = self._pending[target]
+                    if wait:
+                        self._batch_ready.wait_for(lambda queue=queue: len(queue) >= size, timeout=wait)
+                    for _ in range(min(size, len(queue))):
+                        batch.append(queue.popleft())
+                    if not queue:
+                        del self._pending[target]
+
+                try:
+                    rows, futures = zip(*batch, strict=True)
+                    with self._using_model(target) as model:
+                        results = self._generate(model, list(rows))
+                    completed = list(zip(futures, results, strict=True))
+                except Exception as exc:
+                    for _, future in batch:
+                        future.set_exception(exc)
+                else:
+                    for future, result in completed:
+                        future.set_result(result)
+                batch.clear()
+        except BaseException as exc:
+            with self._batch_ready:
+                pending, self._pending = self._pending, defaultdict(deque)
+                self._batch_running = False
+            for remaining in (batch, *pending.values()):
+                for _, future in remaining:
+                    if not future.done():
+                        future.set_exception(exc)
+            raise
 
     def _generate(self, model: PreTrainedModel | PeftModel, rows: list[DecodeRow]) -> list[Generation]:
         budgets = [min(row.request.max_tokens, self.settings.max_model_len - len(row.prompt)) for row in rows]
