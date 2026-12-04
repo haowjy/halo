@@ -7,13 +7,13 @@ import json
 import logging
 import re
 from collections import defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from threading import TIMEOUT_MAX, Condition, Lock
+from threading import TIMEOUT_MAX, Condition, Lock, Thread
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -30,14 +30,11 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoTokenizer,
-    GenerationConfig,
-    LogitsProcessor,
     LogitsProcessorList,
     MinPLogitsWarper,
     PreTrainedModel,
     PreTrainedTokenizerBase,
     RepetitionPenaltyLogitsProcessor,
-    StoppingCriteriaList,
     TopKLogitsWarper,
     TopPLogitsWarper,
 )
@@ -164,16 +161,13 @@ class DecodeRow:
     top_logprobs: int | None
 
 
-class RolloutSampler(LogitsProcessor):
+class RolloutSampler:
     """Filter only the sampler's logits; keep the trainer's temperature-scaled distribution for scoring."""
 
-    def __init__(
-        self, request: SamplingRequest, top_logprobs: int | None, device: torch.device, *, native_sample: bool
-    ):
-        self._samples = request.temperature > 0 and not native_sample
+    def __init__(self, request: SamplingRequest, top_logprobs: int | None, device: torch.device):
+        self._samples = request.temperature > 0
         self._temperature = max(request.temperature, 1e-6) if request.temperature else 1.0
         self._top_logprobs = top_logprobs
-        self._pending: torch.Tensor | None = None
         self._selected: list[torch.Tensor] = []
         self._candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._filters = LogitsProcessorList()
@@ -190,43 +184,30 @@ class RolloutSampler(LogitsProcessor):
         if request.seed is not None and request.temperature:
             self._generator = torch.Generator(device=device).manual_seed(request.seed)
 
-    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-        if self._pending is not None:
-            self._record_sample(input_ids[:, -1:])
+    def sample(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         scaled = scores.float() / self._temperature
-        if self._top_logprobs is not None:
-            self._pending = scaled.log_softmax(dim=-1)
-            if self._top_logprobs:
-                count = min(self._top_logprobs, scaled.size(-1))
-                self._candidates.append(self._pending[0].topk(count))
         logits = self._filters(input_ids, scaled)
         if self._samples:
             token = torch.multinomial(logits.softmax(dim=-1), 1, generator=self._generator)
-            # GenerationMixin selects greedily from the token already drawn for this row.
-            return torch.full_like(logits, -torch.inf).scatter_(1, token, 0)
-        return logits
+        else:
+            token = logits.argmax(dim=-1, keepdim=True)
+        if self._top_logprobs is not None:
+            logprobs = scaled.log_softmax(dim=-1)
+            self._selected.append(logprobs.gather(-1, token)[0])
+            if self._top_logprobs:
+                self._candidates.append(logprobs[0].topk(min(self._top_logprobs, scaled.size(-1))))
+        return token
 
-    def finish(self, generated: torch.Tensor, max_tokens: int, stop: set[int]) -> Generation:
-        tokens = generated[0, :max_tokens].tolist()
-        for i, token in enumerate(tokens):
-            if token in stop:
-                tokens = tokens[: i + 1]
-                break
-        count = len(tokens)
-        if count and self._pending is not None and count == generated.size(1):
-            self._record_sample(generated[:, -1:])
-        logprobs = torch.cat(self._selected[:count]).tolist() if count and self._selected else []
+    def finish(self, tokens: list[int], finish_reason: str) -> Generation:
+        logprobs = torch.cat(self._selected).tolist() if self._selected else []
         candidates = []
-        if count and self._candidates:
-            values, ids = zip(*self._candidates[:count], strict=True)
+        if self._candidates:
+            values, ids = zip(*self._candidates, strict=True)
             candidates = [
                 dict(zip(token_row, logp_row, strict=True))
                 for token_row, logp_row in zip(torch.stack(ids).tolist(), torch.stack(values).tolist(), strict=True)
             ]
-        return Generation(tokens, "stop" if tokens and tokens[-1] in stop else "length", logprobs, candidates)
-
-    def _record_sample(self, token: torch.Tensor) -> None:
-        self._selected.append(self._pending.gather(-1, token)[0])
+        return Generation(tokens, finish_reason, logprobs, candidates)
 
 
 def parse_inkling_message(text: str, *, parse_tools: bool = True, parse_reasoning: bool = True) -> dict[str, Any]:
@@ -335,12 +316,10 @@ class RolloutServer:
     def __init__(self, settings: ServerSettings, model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase):
         self.settings = settings
         self.base = model.eval()
-        # Transformers fills unset request options from the model, including EOS and sampling filters.
         eos = model.generation_config.eos_token_id
         self._eos_token_ids = {eos} if isinstance(eos, int) else set(eos or ())
         if tokenizer.eos_token_id is not None:
             self._eos_token_ids.add(tokenizer.eos_token_id)
-        model.generation_config = GenerationConfig(bos_token_id=model.generation_config.bos_token_id)
         self.tokenizer = tokenizer
         self.served_name = settings.served_model_name or settings.model
         self._lock = Lock()
@@ -576,13 +555,12 @@ class RolloutServer:
 
         result: Future[Generation] = Future()
         with self._batch_ready:
+            if not self._batch_running:
+                # The first request must also be free to return before the batch ends.
+                Thread(target=self._drain_chat_batches, daemon=True).start()
+                self._batch_running = True
             self._pending[name].append((row, result))
             self._batch_ready.notify()
-            leader = not self._batch_running
-            if leader:
-                self._batch_running = True
-        if leader:
-            self._drain_chat_batches()
         return result.result()
 
     def _drain_chat_batches(self) -> None:
@@ -593,7 +571,7 @@ class RolloutServer:
             while True:
                 with self._batch_ready:
                     if not self._pending:
-                        # Release leadership atomically with observing an empty queue.
+                        # Retire the worker atomically with observing an empty queue.
                         self._batch_running = False
                         return
                     target = next(iter(self._pending))
@@ -608,14 +586,13 @@ class RolloutServer:
                 try:
                     rows, futures = zip(*batch, strict=True)
                     with self._using_model(target) as model:
-                        results = self._generate(model, list(rows))
-                    completed = list(zip(futures, results, strict=True))
+                        self._generate(
+                            model, list(rows), on_row_done=lambda i, gen, futures=futures: futures[i].set_result(gen)
+                        )
                 except Exception as exc:
                     for _, future in batch:
-                        future.set_exception(exc)
-                else:
-                    for future, result in completed:
-                        future.set_result(result)
+                        if not future.done():
+                            future.set_exception(exc)
                 batch.clear()
         except BaseException as exc:
             with self._batch_ready:
@@ -627,75 +604,92 @@ class RolloutServer:
                         future.set_exception(exc)
             raise
 
-    def _generate(self, model: PreTrainedModel | PeftModel, rows: list[DecodeRow]) -> list[Generation]:
+    def _generate(
+        self,
+        model: PreTrainedModel | PeftModel,
+        rows: list[DecodeRow],
+        on_row_done: Callable[[int, Generation], None] | None = None,
+    ) -> list[Generation]:
         budgets = [min(row.request.max_tokens, self.settings.max_model_len - len(row.prompt)) for row in rows]
-        if not max(budgets):
-            return [Generation([], "length", [], []) for _ in rows]
+        results: dict[int, Generation] = {}
+
+        def complete(i: int, generation: Generation) -> None:
+            results[i] = generation
+            if on_row_done is not None:
+                on_row_done(i, generation)
+
+        device = self.base.device
+        active: dict[int, RolloutSampler] = {}
+        for i, (row, budget) in enumerate(zip(rows, budgets, strict=True)):
+            if budget:
+                active[i] = RolloutSampler(row.request, row.top_logprobs, device)
+            else:
+                complete(i, Generation([], "length", [], []))
+        if not active:
+            return list(results.values())
 
         stops = [
             set(row.request.stop_token_ids or ()) | (set() if row.request.ignore_eos else self._eos_token_ids)
             for row in rows
         ]
-        device = self.base.device
         prompt_width = max(len(row.prompt) for row in rows)
         left_pads = [prompt_width - len(row.prompt) for row in rows]
         pad = self.tokenizer.pad_token_id
         if pad is None:
             pad = 0
-        ids = torch.tensor(
+        capacity = prompt_width + max(budgets)
+        ids = torch.empty((len(rows), capacity), device=device, dtype=torch.long)
+        ids[:, :prompt_width] = torch.tensor(
             [[pad] * left + row.prompt for left, row in zip(left_pads, rows, strict=True)], device=device
         )
-        mask = torch.tensor([[0] * left + [1] * (prompt_width - left) for left in left_pads], device=device)
-        single = len(rows) == 1
-        native_sample = single and rows[0].request.temperature > 0 and rows[0].request.seed is None
-        samplers = [RolloutSampler(row.request, row.top_logprobs, device, native_sample=native_sample) for row in rows]
-        if single:
-            processors = LogitsProcessorList(samplers)
-            criteria = StoppingCriteriaList()
-        else:
-            limits = torch.tensor(budgets, device=device)
-            stop_width = max(map(len, stops))
-            stop_ids = (
-                torch.tensor([sorted(stop) + [-1] * (stop_width - len(stop)) for stop in stops], device=device)
-                if stop_width
-                else None
-            )
-
-            def sample_rows(input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-                # Repetition penalties see real prompt tokens, not synthetic padding.
-                return torch.cat(
-                    [
-                        sampler(input_ids[i : i + 1, left:], scores[i : i + 1])
-                        for i, (sampler, left) in enumerate(zip(samplers, left_pads, strict=True))
-                    ]
-                )
-
-            def stop_rows(input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
-                done = input_ids.size(1) - prompt_width >= limits
-                if stop_ids is not None:
-                    done |= (input_ids[:, -1:] == stop_ids).any(dim=1)
-                return done
-
-            processors = LogitsProcessorList([sample_rows])
-            criteria = StoppingCriteriaList([stop_rows])
-
-        sequences = model.generate(
-            input_ids=ids,
-            attention_mask=mask,
-            generation_config=GenerationConfig(
-                max_new_tokens=max(budgets),
-                pad_token_id=pad,
-                eos_token_id=(sorted(stops[0]) or None) if single else None,
-                do_sample=native_sample,
-                top_k=0 if native_sample else None,
-            ),
-            logits_processor=processors,
-            stopping_criteria=criteria,
+        mask = torch.ones_like(ids)
+        mask[:, :prompt_width] = torch.tensor(
+            [[0] * left + [1] * (prompt_width - left) for left in left_pads], device=device
         )
-        return [
-            sampler.finish(sequences[i : i + 1, prompt_width:], budget, stop)
-            for i, (sampler, budget, stop) in enumerate(zip(samplers, budgets, stops, strict=True))
-        ]
+        input_ids = ids[:, :prompt_width].contiguous()
+        prompt_mask = mask[:, :prompt_width]
+        position_ids = (prompt_mask.cumsum(-1) - 1).masked_fill_(prompt_mask == 0, 1)
+        cache = None
+        logits_kwargs = {"logits_to_keep": 1} if self.base._supports_logits_to_keep() else {}
+        pad_input = ids.new_full((1, 1), pad)
+        generated: list[list[int]] = [[] for _ in rows]
+
+        for end in range(prompt_width, capacity):
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=mask[:, :end],
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=True,
+                return_dict=True,
+                **logits_kwargs,
+            )
+            cache = outputs.cache
+            if cache is None:
+                raise RuntimeError("Rollout model did not return a cache with use_cache=True.")
+            scores = outputs.logits[:, -1]
+
+            # Keep the cache rectangular, but don't sample or score rows that have finished.
+            tokens = [pad_input] * len(rows)
+            for i, sampler in active.items():
+                tokens[i] = sampler.sample(ids[i : i + 1, left_pads[i] : end], scores[i : i + 1])
+            input_ids = torch.cat(tokens)
+            step = end - prompt_width + 1
+            for i, token in enumerate(input_ids.squeeze(-1).tolist()):
+                if i not in active:
+                    continue
+                generated[i].append(token)
+                stopped = token in stops[i]
+                if stopped or step == budgets[i]:
+                    sampler = active.pop(i)
+                    complete(i, sampler.finish(generated[i], "stop" if stopped else "length"))
+            if not active:
+                break
+
+            ids[:, end : end + 1] = input_ids
+            position_ids = position_ids[:, -1:] + 1
+
+        return [results[i] for i in range(len(rows))]
 
     def _score_prompt(self, model: PreTrainedModel | PeftModel, prompt: list[int]) -> list[dict | None]:
         ids = torch.tensor([prompt], device=self.base.device)
