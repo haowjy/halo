@@ -235,13 +235,12 @@ def test_concurrent_chat_batches_match_unpadded_forwards(checkpoint, tmp_path, m
         )
     )
     if attention != "eager":
+        # Exercise the CPU FlexAttention path without compiling in the short-lived batch worker.
         inkling2_relative_flex.register_inkling2_relative_flex()
         monkeypatch.setattr(flex_attention_module, "_validate_device", no_device_check)
-        monkeypatch.setattr(
-            inkling2_relative_flex,
-            "_compiled_flex",
-            torch.compile(flex_attention_module.flex_attention, dynamic=True, backend="aot_eager"),
-        )
+        monkeypatch.setattr(flex_attention_module, "_FLEX_ATTENTION_DISABLE_COMPILE_DEBUG", True)
+        monkeypatch.setattr(inkling2_relative_flex, "_compiled_flex", flex_attention_module.flex_attention)
+        monkeypatch.setattr(inkling2_relative_flex, "_compiled_block_mask", flex_attention_module.create_block_mask)
     rollout.base.config._attn_implementation = attention
     sizes = []
 
