@@ -605,7 +605,7 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     config = tmp_path / "recipe.yaml"
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
-    assert parsed_field(parsed, "packed_microbatch_tokens") == 16384
+    assert parsed_field(parsed, "packed_microbatch_tokens") is None
     assert parsed_field(parsed, "max_train_row_tokens") == 16384
     assert parsed_field(parsed, "gradient_accumulation_steps") == 8
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()

@@ -146,7 +146,10 @@ loss_forward_importance_weights: true
 per_device_train_batch_size: 1
 # Two groups on one trainer rank so a single tied group does not empty the step.
 gradient_accumulation_steps: 8
-packed_microbatch_tokens: 16384
+# Leave packed_microbatch_tokens unset at EP1: with 8 multi-turn episodes/round,
+# packing relaxes past 16,384 into ~24k-token bins when a round needs >8 bins,
+# exceeding the ~18.6k EP1 H200 memory ceiling. Unpacked 1-row micro-batches stay
+# strictly <= max_train_row_tokens and are hidden behind prefetch during rollouts.
 # Drop prompt-plus-completion rows above the EP1 H200 training budget.
 max_train_row_tokens: 16384
 learning_rate: 5.0e-6

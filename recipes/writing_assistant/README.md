@@ -95,11 +95,12 @@ One trainer rank collects two groups of four episodes per step and
 prefetches one round. A single tied group can be dropped without emptying
 the step. When an actor's history exceeds an estimated 24,576 input tokens,
 the environment summarizes older turns and keeps up to 12,000 recent
-tokens without splitting tool calls from their replies. The EP1 H200
-trainer drops turn rows whose prompt and completion total over 16,384 tokens.
-Packing targets 16,384 tokens per micro-batch, but can exceed that target
-if the round's rows do not fit in eight micro-batches. This configuration
-has not run end to end on a GPU.
+tokens without splitting tool calls from their replies. The EP1 H200 trainer drops turn rows whose prompt and completion total over
+16,384 tokens and leaves `packed_microbatch_tokens` unset so each micro-batch
+forwards a single turn row (strictly ≤ 16,384 tokens); packing would relax past
+the budget into ~24k-token bins when eight multi-turn episodes exceed eight bins,
+while unpacked backward passes are hidden behind rollout prefetch. This
+configuration has not run end to end on a GPU.
 
 Only the environment reward is active by default. Set a trusted judge endpoint
 before enabling `canon`, `delivery`, or `request_met`. The first two audit
