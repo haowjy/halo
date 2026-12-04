@@ -22,6 +22,7 @@ from writing_assistant.suites.situations import Situations
 from writing_assistant.suites.situations.initial_states import initial_state
 from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES
 
+from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from halo.rewards.scorers import judge
@@ -598,13 +599,18 @@ def test_canon_judge_requests_only_when_a_canon_check_can_fire(play, monkeypatch
 
 
 def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("DIST_NCCL_TIMEOUT_MINUTES", "105")
     monkeypatch.setattr(transformers.training_args, "is_torch_bf16_gpu_available", lambda: True)
     recipe = Path(train.__file__).with_name("grpo-inkling2-mini.yaml").read_text(encoding="utf-8")
     config = tmp_path / "recipe.yaml"
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") == 16384
-    assert parsed_field(parsed, "max_train_row_tokens") == 28672
+    assert parsed_field(parsed, "max_train_row_tokens") == 16384
+    assert parsed_field(parsed, "gradient_accumulation_steps") == 8
+    rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
+    assert rollout.request_timeout == 1800
+    assert rollout.episode_timeout == 5400
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "request_met"}
     assert judges["canon"].unless == "canon_off"

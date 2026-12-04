@@ -78,7 +78,7 @@ They must load the same checkpoint snapshot and share `rollout_adapter_dir`
 at the same absolute path for adapter updates.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python -m recipes.writing_assistant.train \
+DIST_NCCL_TIMEOUT_MINUTES=105 CUDA_VISIBLE_DEVICES=0 python -m recipes.writing_assistant.train \
   recipes/writing_assistant/grpo-inkling2-mini.yaml
 ```
 
@@ -86,12 +86,20 @@ Rank-32 LoRA trains the text tower's 96 q/k/v/o projections. The attention gate,
 experts, routers, loop controllers, and vision tower stay frozen. At EP1 the
 loader decodes the release's quantized experts to BF16; budget memory for
 the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
-and 24,576 per episode. It prefetches one rollout round. When an actor's
-history exceeds an estimated 24,576 input tokens, the environment summarizes
-older turns and keeps up to 12,000 recent tokens, without splitting tool
-calls from their replies. Turn rows pack into 16,384-token micro-batches.
-A row over 28,672 tokens (the compaction threshold plus one turn's output)
-leaves the batch. This recipe has not run end to end on a GPU.
+and 24,576 per episode. The rollout timeouts allow 1,800 seconds per request
+and 5,400 seconds per episode at about 4.9 output tokens per second per
+stream. Set `DIST_NCCL_TIMEOUT_MINUTES=105` when launching the trainer to
+leave 15 minutes between the episode deadline and the collective watchdog.
+
+One trainer rank collects two groups of four episodes per step and
+prefetches one round. A single tied group can be dropped without emptying
+the step. When an actor's history exceeds an estimated 24,576 input tokens,
+the environment summarizes older turns and keeps up to 12,000 recent
+tokens without splitting tool calls from their replies. The EP1 H200
+trainer drops turn rows whose prompt and completion total over 16,384 tokens.
+Packing targets 16,384 tokens per micro-batch, but can exceed that target
+if the round's rows do not fit in eight micro-batches. This configuration
+has not run end to end on a GPU.
 
 Only the environment reward is active by default. Set a trusted judge endpoint
 before enabling `canon`, `delivery`, or `request_met`. The first two audit

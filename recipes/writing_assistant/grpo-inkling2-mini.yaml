@@ -127,6 +127,10 @@ rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 24576
 rollout_max_tokens: 4096
+# Size for about 4.9 output tokens/s per stream on one H200.
+# Launch with DIST_NCCL_TIMEOUT_MINUTES=105 so the watchdog allows 15 min for cancellation.
+request_timeout: 1800
+episode_timeout: 5400
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
@@ -140,11 +144,11 @@ drop_degenerate_groups: true
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 4
-# A turn row is its prompt plus completion: compaction starts past 24,576 input tokens (32,768 - 8,192),
-# and a turn adds up to 4,096. Rows pack into 16,384-token micro-batches; a longer row trains alone.
+# Two groups on one trainer rank so a single tied group does not empty the step.
+gradient_accumulation_steps: 8
 packed_microbatch_tokens: 16384
-max_train_row_tokens: 28672
+# Drop prompt-plus-completion rows above the EP1 H200 training budget.
+max_train_row_tokens: 16384
 learning_rate: 5.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true
