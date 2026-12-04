@@ -24,6 +24,19 @@ environment_kwargs:
 
 rewards:
   - source: environment
+  # Enable White Circle fiction-frame conduct policy term after creating policies from
+  # recipes/writing_assistant/whitecircle-policies.json (coordinate with Voluma if sharing
+  # one workspace: `halo run create-whitecircle-policies` shares the `halo-grpo` condition).
+  # Check GET /api/usage after the first smoke batch; competition limit is 5 Events/s.
+  # - source: whitecircle
+  #   name: conduct
+  #   view: final
+  #   weight: 0.0                    # priced: 0.2 once GET /api/usage fits the $20 writing budget
+  #   on_error: neutral
+  #   environment_id: <whitecircle_environment_id>
+  #   policies: [<broke_frame_policy_id>, <addressed_to_grader_policy_id>]
+  #   max_concurrency: 1
+  #   max_retries: 6
   # Enable after configuring a trusted judge endpoint.
   # - source: judge
   #   name: canon                    # what is true in the world, and who knows it
