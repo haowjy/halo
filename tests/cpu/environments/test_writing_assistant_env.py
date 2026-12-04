@@ -54,7 +54,7 @@ def world(tmp_path: Path) -> Library:
                     "cast": "subject",
                     "brief": "Editor brief",
                     "reads": ["kb/private.md"],
-                    "tools": ["read", "edit", "say_to"],
+                    "tools": ["read", "edit", "message"],
                 },
             },
             "script": [{"say": "That is enough; finish.", "to": ["writer"]}],
@@ -78,12 +78,14 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     episode_ids, (reset,) = env.reset([row["prompt"]], [ctx])
     assert reset.observation[-1]["content"] == "author: Draft the arrival."
     assert {tool["function"]["name"] for tool in asyncio.run(env.discover_tools_schema())} == {
-        "list_files",
+        "ls",
         "read",
         "grep",
         "write",
         "edit",
-        "say_to",
+        "move",
+        "delete",
+        "message",
         "conversation_end",
     }
 
@@ -104,15 +106,15 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
 
     result = step(
         tool_calls=[
-            _tool("list_files", "list"),
+            _tool("ls", "list"),
             _tool("read", "hide", path="kb/private.md"),
             _tool("read", "read", path="scene.md"),
-            _tool("say_to", "say", actors=["editor"], text="First note, just for you."),
+            _tool("message", "say", actors=["editor"], text="First note, just for you."),
         ]
     )
     replies = [m for m in result.observation if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in replies] == ["list", "hide", "read", "say"]
-    assert json.loads(replies[0]["content"])["files"] == [{"path": "scene.md", "chars": 15}]
+    assert json.loads(replies[0]["content"])["files"] == [{"path": "scene.md", "words": 4, "readonly": False}]
     assert json.loads(replies[1]["content"])["error"] == "no such file: kb/private.md"
     assert json.loads(replies[2]["content"])["text"] == "A boat came in."
 
@@ -123,7 +125,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert {tool["function"]["name"] for tool in env.observation_tools(editor.trajectory)} == {
         "read",
         "edit",
-        "say_to",
+        "message",
     }
     edited = step(
         tool_calls=[
@@ -249,6 +251,44 @@ def play(isolated_registry):
         return env, step
 
     return start
+
+
+@pytest.mark.parametrize("keep_draft", [True, False])
+def test_move_and_delete_in_compaction_and_scoring(play, keep_draft):
+    files = {"scene.md": "A ferry arrived.", "obsolete.md": "An abandoned draft."}
+    env, step = play(
+        files=files,
+        carry_reasoning=True,
+        compaction_context_window=400,
+        compaction_reserve_tokens=100,
+        compaction_keep_recent_tokens=0,
+    )
+    changed = step(
+        reasoning="A" * 1400,
+        tool_calls=[
+            _tool("move", "rename", src="scene.md", dst="draft.md"),
+            _tool("delete", "remove", path="obsolete.md"),
+        ],
+    )
+    summary = changed.observation[-1]["content"]
+    calls = [_tool("conversation_end", "end", reason="Done.")]
+    if not keep_draft:
+        calls.insert(0, _tool("delete", "discard", path="draft.md"))
+    done = step("The workspace is ready.", tool_calls=calls)
+
+    assert done.done and not done.truncated
+    assert done.trajectory.total_reward == float(keep_draft)
+    assert "- move: scene.md -> draft.md" in summary
+    assert "- delete: obsolete.md" in summary
+    sample = env._scoring_sample(done.trajectory)
+    assert "scene.md (deleted)" in sample.final_answer
+    assert "obsolete.md (deleted)" in sample.final_answer
+    if keep_draft:
+        assert "draft.md\nA ferry arrived." in sample.final_answer
+    else:
+        assert "draft.md" not in sample.final_answer
+    assert "An abandoned draft." not in sample.final_answer
+    assert sample.reference["files"] == files
 
 
 def test_repetition_shaping_uses_reasoning_and_changed_files(play):
@@ -385,7 +425,7 @@ def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
     first_prefix = len(first.trajectory.messages)
     assert not any("[Compacted earlier turns]" in msg["content"] for msg in first.observation)
     step(tool_calls=[_tool("read", "read", path="scene.md")])
-    result = step(tool_calls=[_tool("list_files", "list")])
+    result = step(tool_calls=[_tool("ls", "list")])
     view = result.observation
     assert sum(len(msg["content"]) for msg in view) < 1200
     assert any("[Compacted earlier turns]" in msg["content"] and "scene.md" in msg["content"] for msg in view)
@@ -415,7 +455,7 @@ def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
         },
     )
     step(tool_calls=[_tool("write", "write", path="writer-only.md", text="A" * 1400)])
-    folded = step(tool_calls=[_tool("list_files", "list")])
+    folded = step(tool_calls=[_tool("ls", "list")])
     assert any("[Compacted earlier turns]" in msg["content"] for msg in folded.observation)
     handoff = step("The draft is ready.")
     assert not handoff.done

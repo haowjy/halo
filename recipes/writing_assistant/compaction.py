@@ -17,7 +17,7 @@ def _tokens(message: Message) -> int:
 
 def _beats(message: Message) -> list[str]:
     if message.role == "tool":
-        if message.name not in ("read", "write", "edit", "say_to", "conversation_end"):
+        if message.name not in ("read", "write", "edit", "ls", "move", "delete", "message", "conversation_end"):
             return []
         # A large result can already be truncated by the observation cap.
         try:
@@ -26,19 +26,24 @@ def _beats(message: Message) -> list[str]:
             return [f"- {message.name} result: {message.content[:200]}"]
         if not result["ok"]:
             return [f"- {message.name} failed: {result['error'][:200]}"]
-        detail = " ".join(str(result.get(key, "")) for key in ("path", "text")).strip()
+        if message.name == "move":
+            detail = f"{result['src']} -> {result['dst']}"
+        elif message.name == "ls":
+            detail = ", ".join(file["path"] for file in result["files"]) or "no visible files"
+        else:
+            detail = " ".join(str(result.get(key, "")) for key in ("path", "text")).strip()
         return [f"- {message.name}: {detail[:200]}" if detail else f"- {message.name} succeeded"]
     beats = [f"- {message.role}: {message.content.strip()[:200]}"] if message.content.strip() else []
     for call in message.tool_calls or ():
         function = call["function"]
-        if function["name"] == "say_to":
+        if function["name"] == "message":
             args = function.get("arguments", {})
             try:
                 args = json.loads(args) if isinstance(args, str) else args
             except ValueError:
                 continue
             if isinstance(args, dict) and args.get("text"):
-                beats.append(f"- assistant (say_to {args.get('actors', [])}): {str(args['text'])[:200]}")
+                beats.append(f"- assistant (message {args.get('actors', [])}): {str(args['text'])[:200]}")
     return beats
 
 

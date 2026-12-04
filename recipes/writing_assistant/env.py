@@ -112,9 +112,9 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
     return frozenset(active | {_ALWAYS_ON})
 
 
-def _subject_writes(episode: Episode) -> dict[str, str]:
-    before = {}
-    after = {}
+def _subject_writes(episode: Episode) -> dict[str, str | None]:
+    before: dict[str, str | None] = {}
+    after: dict[str, str | None] = {}
     for event in episode.events:
         if event.kind == "file_write" and episode.actors[event.actor] == SUBJECT:
             path = event.data["path"]
@@ -450,9 +450,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             reward += self._book_tool_call(trajectory, name, result["ok"])
             if not result["ok"]:
                 stalls.append((name, result["error"]))
-            elif name in ("edit", "write") and any(
-                e.kind == "file_write" and e.data["before"] == e.data["after"] for e in episode.events[start:]
-            ):
+            elif any(e.kind == "file_write" and e.data["before"] == e.data["after"] for e in episode.events[start:]):
                 state.stalls += 1
                 stalls.append(("no-op", ""))
         # A mixed batch that advances the work is not a stalled turn.
@@ -470,7 +468,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
         lines = [e.data["text"] for e in own if e.kind == "say" and e.data["text"].strip()]
         writes = [e for e in own if e.kind == "file_write"]
-        changed = [text for text in _subject_writes(episode).values() if text.strip()]
+        changed = [text for text in _subject_writes(episode).values() if text is not None and text.strip()]
         repetition = repetition_loop(
             "\n\n".join(call.reasoning for call in episode.calls if episode.actors[call.actor] == SUBJECT),
             "\n\n".join([*lines, *changed]),
@@ -542,7 +540,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 speaker += " (to " + ", ".join(event.data["to"]) + ")"
             lines.append(f"{speaker}: {event.data['text']} [visible to: {', '.join(event.visible_to)}]")
         if changed := _subject_writes(episode):
-            lines.append("--- CHANGED FILES ---\n" + "\n\n".join(f"{path}\n{text}" for path, text in changed.items()))
+            files = [f"{path} (deleted)" if text is None else f"{path}\n{text}" for path, text in changed.items()]
+            lines.append("--- CHANGED FILES ---\n" + "\n\n".join(files))
         return "\n\n".join(lines)
 
     def _scoring_reference(self, trajectory: Trajectory) -> dict[str, Any]:
