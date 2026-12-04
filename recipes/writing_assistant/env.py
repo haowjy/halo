@@ -88,6 +88,7 @@ class _Situation:
     consecutive_stalls: int = 0
     compactions: int = 0
     repetition: dict[str, int | float] | None = None
+    meld: dict[str, Any] | None = None
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -130,6 +131,22 @@ def _repetition(episode: Episode) -> dict[str, int | float]:
     )
 
 
+_MELD_KINDS = frozenset({"roleplay", "advance_scene", "build_world"})
+
+
+def _meld_prose(episode: Episode, device: str) -> dict[str, Any] | None:
+    """Score subject-written prose with odeveloper/meld (MIT); returns None if no prose."""
+    own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
+    parts = [e.data["text"].strip() for e in own if e.kind == "say" and e.data["text"].strip()]
+    parts.extend(text.strip() for text in _subject_writes(episode).values() if text is not None and text.strip())
+    joined = "\n\n".join(parts)
+    if not joined:
+        return None
+    from writing_assistant.llm.meld import score_meld  # noqa: PLC0415 - lazy import when meld_weight > 0
+
+    return dict(score_meld(joined, device=device, local_files_only=False))
+
+
 def _subject_writes(episode: Episode) -> dict[str, str | None]:
     before: dict[str, str | None] = {}
     after: dict[str, str | None] = {}
@@ -163,7 +180,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     DEFAULT_MAX_TURNS = 32
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
     DEFAULT_TOOL_ERROR_PENALTY = 0.0
-    SHAPING_COMPONENTS = ("degenerate_loop", "repetition_loop")
+    SHAPING_COMPONENTS = ("degenerate_loop", "repetition_loop", "meld_ai_slop")
     EPISODE_FACTS = (
         "clean_completion",
         "subject_output",
@@ -190,6 +207,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         compaction_context_window: int = 0,
         compaction_reserve_tokens: int = 16384,
         compaction_keep_recent_tokens: int = 20000,
+        meld_weight: float = 0.0,
+        meld_device: str = "cpu",
         **kwargs,
     ):
         super().__init__(max_observation_chars=max_observation_chars, **kwargs)
@@ -221,6 +240,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             compaction_keep_recent_tokens=compaction_keep_recent_tokens,
         )
         self._max_consecutive_stalls = max_consecutive_stalls
+        if meld_weight < 0.0:
+            raise ValueError(f"meld_weight must be >= 0, got {meld_weight}")
+        self._meld_weight = float(meld_weight)
+        self._meld_device = meld_device
         self._compaction = None
         if compaction_context_window:
             self._compaction = Compaction(
@@ -372,6 +395,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             # The scan is pure Python over the whole episode; off the loop it does not stall the actor's other
             # episodes. Grading runs synchronously right after this step returns.
             state.repetition = await asyncio.to_thread(_repetition, state.episode)
+            if self._meld_weight > 0.0 and state.episode.state["task"]["kind"] in _MELD_KINDS:
+                state.meld = await asyncio.to_thread(_meld_prose, state.episode, self._meld_device)
         return outcome
 
     async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
@@ -528,8 +553,20 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         elif kind == "rebuild_kb":
             required = rebuild_kb_delivered(episode)
         success = required if kind == "build_world" else complete and output and required
+        meld_metrics = {}
+        meld_penalty = 0.0
+        if state.meld is not None:
+            meld_score = float(state.meld["score"])
+            meld_metrics = {
+                "episode/meld_p_ai": float(state.meld["p_ai"]),
+                "episode/meld_score": meld_score,
+            }
+            if success and self._meld_weight > 0.0:
+                # Capped hinge at logit 0 (p_ai <= 0.5 pays 0 penalty), bounded to [-meld_weight, 0].
+                meld_penalty = self._meld_weight * min(1.0, max(0.0, meld_score) / 4.0)
         trajectory.info[_OUTCOMES] = {
             **gate_metrics,
+            **meld_metrics,
             SOLVE_RATE_KEY: float(success),
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
@@ -553,6 +590,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             {
                 "degenerate_loop": -min(0.3, 0.05 * (repeats + state.stalls)),
                 "repetition_loop": -repetition["penalty"],
+                "meld_ai_slop": -meld_penalty,
             },
         )
 
