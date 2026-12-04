@@ -1,0 +1,712 @@
+"""Serve text rollouts and local PEFT adapters over HTTP on a trusted network."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+from typing import Any, Literal
+from uuid import uuid4
+
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from jinja2 import TemplateError
+from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
+from pydantic import BaseModel, Field
+from safetensors import SafetensorError
+from safetensors.torch import load_file
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
+    GenerationConfig,
+    LogitsProcessor,
+    LogitsProcessorList,
+    MinPLogitsWarper,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    RepetitionPenaltyLogitsProcessor,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+)
+from transformers.core_model_loading import rename_source_key
+
+from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms
+from halo.model_loading.finalization import finalize_loaded_model
+from halo.models.families.inkling2 import apply_inkling2_patches
+
+logger = logging.getLogger(__name__)
+
+_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
+_INSTANCE_ID = str(uuid4())
+_PEFT_PREFIX = "base_model.model."
+_INKLING_MESSAGE = "<|message_model|>"
+_INKLING_END = "<|end_message|>"
+_INKLING_STOP = "<|content_model_end_sampling|>"
+_INKLING_THINKING = "<|content_thinking|>"
+_INKLING_TEXT = "<|content_text|>"
+_INKLING_TOOL = "<|content_invoke_tool_json|>"
+_INKLING_BLOCK = re.compile(
+    rf"{re.escape(_INKLING_MESSAGE)}([^<]*)"
+    rf"({re.escape(_INKLING_THINKING)}|{re.escape(_INKLING_TEXT)}|{re.escape(_INKLING_TOOL)})"
+    rf"(.*?)(?={re.escape(_INKLING_END)}|{re.escape(_INKLING_MESSAGE)}|{re.escape(_INKLING_STOP)}|\Z)",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSettings:
+    model: str
+    served_model_name: str | None = None
+    dtype: str = "bfloat16"
+    device: str = "auto"
+    attn_implementation: str | None = None
+    max_model_len: int = 32768
+    max_lora_rank: int = 64
+    max_loras: int = 4
+    max_cpu_loras: int = 8
+    tool_call_parser: Literal["inkling", "none"] = "inkling"
+    reasoning_parser: Literal["inkling", "none"] = "inkling"
+    pad_token: str | None = None
+
+
+class TokenizeRequest(BaseModel):
+    prompt: str
+
+
+class DetokenizeRequest(BaseModel):
+    model: str | None = None
+    tokens: list[int]
+
+
+class AdapterRequest(BaseModel):
+    lora_name: str = Field(min_length=1, pattern=r"^[^.]+$")
+
+
+class LoadAdapterRequest(AdapterRequest):
+    lora_path: str = Field(min_length=1)
+
+
+class SamplingRequest(BaseModel):
+    model: str | None = None
+    temperature: float = Field(default=1.0, ge=0, allow_inf_nan=False)
+    top_p: float = Field(default=1.0, gt=0, le=1)
+    top_k: int = Field(default=-1, ge=-1)
+    min_p: float = Field(default=0.0, ge=0, le=1)
+    repetition_penalty: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    max_tokens: int = Field(default=2048, ge=0)
+    stop_token_ids: list[int] | None = None
+    seed: int | None = Field(default=None, ge=-(1 << 63), lt=1 << 64)
+    stream: Literal[False] = False
+    return_token_ids: bool = False
+
+
+class ChatRequest(SamplingRequest):
+    messages: list[dict[str, Any]] = Field(min_length=1)
+    tools: list[dict[str, Any]] | None = None
+    reasoning_effort: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+    thinking_token_budget: None = None
+    logprobs: bool = False
+    top_logprobs: int = Field(default=0, ge=0)
+
+
+class CompletionRequest(SamplingRequest):
+    prompt: str | list[str] | list[int] | list[list[int]]
+    prompt_logprobs: int | None = Field(default=None, ge=0)
+    logprobs: int | None = Field(default=None, ge=0)
+    n: int = Field(default=1, ge=1)
+    structured_outputs: None = None
+
+
+@dataclass(slots=True)
+class Generation:
+    ids: list[int]
+    finish_reason: str
+    logprobs: list[float]
+    candidates: list[dict[int, float]]
+
+
+class RolloutSampler(LogitsProcessor):
+    """Filter only the sampler's logits; keep the trainer's temperature-scaled distribution for scoring."""
+
+    def __init__(self, request: SamplingRequest, top_logprobs: int | None, device: torch.device):
+        self._temperature = max(request.temperature, 1e-6) if request.temperature else 1.0
+        self._top_logprobs = top_logprobs
+        self._pending: torch.Tensor | None = None
+        self._selected: list[torch.Tensor] = []
+        self._candidates: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._filters = LogitsProcessorList()
+        if request.repetition_penalty != 1:
+            self._filters.append(RepetitionPenaltyLogitsProcessor(request.repetition_penalty))
+        if request.temperature:
+            if request.top_k > 0:
+                self._filters.append(TopKLogitsWarper(request.top_k))
+            if request.min_p > 0:
+                self._filters.append(MinPLogitsWarper(request.min_p))
+            if request.top_p < 1:
+                self._filters.append(TopPLogitsWarper(request.top_p))
+        self._generator = None
+        if request.seed is not None and request.temperature:
+            self._generator = torch.Generator(device=device).manual_seed(request.seed)
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        if self._pending is not None:
+            self._record_sample(input_ids[:, -1:])
+        scaled = scores.float() / self._temperature
+        if self._top_logprobs is not None:
+            self._pending = scaled.log_softmax(dim=-1)
+            if self._top_logprobs:
+                count = min(self._top_logprobs, scaled.size(-1))
+                self._candidates.append(self._pending[0].topk(count))
+        logits = self._filters(input_ids, scaled)
+        if self._generator is not None:
+            token = torch.multinomial(logits.softmax(dim=-1), 1, generator=self._generator)
+            # GenerationMixin has no per-request generator; greedy selection consumes this seeded draw.
+            return torch.full_like(logits, -torch.inf).scatter_(1, token, 0)
+        return logits
+
+    def finish(self, sequences: torch.Tensor, prompt_length: int, stop: set[int]) -> Generation:
+        tokens = sequences[0, prompt_length:].tolist()
+        if self._pending is not None:
+            self._record_sample(sequences[:, -1:])
+        logprobs = torch.cat(self._selected).tolist() if self._selected else []
+        candidates = []
+        if self._candidates:
+            values, ids = zip(*self._candidates, strict=True)
+            candidates = [
+                dict(zip(token_row, logp_row, strict=True))
+                for token_row, logp_row in zip(torch.stack(ids).tolist(), torch.stack(values).tolist(), strict=True)
+            ]
+        return Generation(tokens, "stop" if tokens and tokens[-1] in stop else "length", logprobs, candidates)
+
+    def _record_sample(self, token: torch.Tensor) -> None:
+        self._selected.append(self._pending.gather(-1, token)[0])
+
+
+def parse_inkling_message(text: str, *, parse_tools: bool = True, parse_reasoning: bool = True) -> dict[str, Any]:
+    """Parse Inkling message blocks, omitting tool calls whose JSON did not finish."""
+    content, reasoning, calls = [], [], []
+    for block in _INKLING_BLOCK.finditer(text):
+        recipient, marker, value = block.groups()
+        if marker == _INKLING_THINKING and parse_reasoning:
+            reasoning.append(value)
+        elif marker == _INKLING_TOOL and parse_tools:
+            try:
+                payload = json.loads(value)
+            except ValueError:
+                continue
+            if not isinstance(payload, dict) or not isinstance(payload.get("args"), dict):
+                continue
+            name = payload.get("name") or recipient.strip()
+            if not isinstance(name, str) or not name:
+                continue
+            calls.append(
+                {
+                    "id": f"call_{len(calls)}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(payload["args"])},
+                }
+            )
+        elif marker == _INKLING_TEXT:
+            content.append(value)
+        else:
+            content.append(block.group())
+    return {
+        "role": "assistant",
+        "content": "".join(content),
+        "reasoning_content": "".join(reasoning),
+        "tool_calls": calls,
+    }
+
+
+def _validate_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy messages, joining text parts and decoding OpenAI tool arguments for HF chat templates."""
+    messages = deepcopy(messages)
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            if not all(isinstance(part, dict) and part.get("type") == "text" for part in content):
+                raise ValueError("Only text message parts are supported.")
+            message["content"] = "".join(part["text"] for part in content)
+        for call in message.get("tool_calls") or ():
+            function = call["function"]
+            arguments = function["arguments"]
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            if not isinstance(arguments, dict):
+                raise ValueError("Tool arguments must be a JSON object.")
+            function["arguments"] = arguments
+    return messages
+
+
+def _resolve_adapter_layout(
+    model: PreTrainedModel, config: LoraConfig, state: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    live_paths = dict(model.named_modules())
+    paths = {key.partition(".lora_")[0].removeprefix(_PEFT_PREFIX) for key in state if ".lora_" in key}
+    missing = paths - live_paths.keys()
+    if not missing:
+        # Halo's wire config has no base_model_name_or_path and names only module suffixes.
+        if paths and not config.base_model_name_or_path:
+            config.target_modules = paths
+        return state
+    renames, converters = reversed_export_transforms(export_conversions(model))
+    hub_to_live = {}
+    for live in live_paths:
+        hub, claimed_by = rename_source_key(f"{live}.weight", renames, converters, reverse=True)
+        if claimed_by is None and hub.removesuffix(".weight") in missing:
+            hub_to_live.setdefault(hub.removesuffix(".weight"), []).append(live)
+    unresolved = {path for path in missing if len(hub_to_live.get(path, ())) != 1}
+    if unresolved:
+        keys = [key for key in state if key.partition(".lora_")[0].removeprefix(_PEFT_PREFIX) in unresolved]
+        raise ValueError(f"Adapter tensors do not match unambiguous live module paths: {sorted(keys)}")
+    remapped = {}
+    targets = set()
+    for key, tensor in state.items():
+        module, marker, leaf = key.partition(".lora_")
+        if not marker:
+            raise ValueError(f"Cannot remap non-LoRA tensor {key!r} in a hub-spelled adapter.")
+        path = module.removeprefix(_PEFT_PREFIX)
+        live = hub_to_live[path][0] if path in missing else path
+        targets.add(live)
+        new_key = f"{_PEFT_PREFIX}{live}{marker}{leaf}"
+        if new_key in remapped:
+            raise ValueError(f"Multiple adapter tensors map to {new_key!r}.")
+        remapped[new_key] = tensor
+    config.target_modules = targets
+    return remapped
+
+
+class RolloutServer:
+    def __init__(self, settings: ServerSettings, model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase):
+        self.settings = settings
+        self.base = model.eval()
+        # Transformers fills unset request options from the checkpoint, including sampling filters.
+        defaults = model.generation_config
+        model.generation_config = GenerationConfig(
+            bos_token_id=defaults.bos_token_id, eos_token_id=defaults.eos_token_id
+        )
+        self.tokenizer = tokenizer
+        self.served_name = settings.served_model_name or settings.model
+        self._lock = Lock()
+        self._tokenizer_lock = Lock()
+        self._peft: PeftModel | None = None
+        self._adapters: dict[str, Path] = {}
+        self._vocab_size = model.get_input_embeddings().num_embeddings
+
+    def model_cards(self) -> list[dict[str, Any]]:
+        with self._lock:
+            names = [(self.served_name, None), *((name, self.served_name) for name in self._adapters)]
+        return [
+            {"id": name, "object": "model", "parent": parent, "max_model_len": self.settings.max_model_len}
+            for name, parent in names
+        ]
+
+    def server_info(self) -> dict[str, Any]:
+        settings = self.settings
+        return {
+            "backend": "transformers",
+            "model_path": settings.model,
+            "served_model_name": self.served_name,
+            "model_type": self.base.config.model_type,
+            "dtype": settings.dtype,
+            "max_model_len": settings.max_model_len,
+            "enable_lora": True,
+            "max_lora_rank": settings.max_lora_rank,
+            "max_loras": settings.max_loras,
+            "max_cpu_loras": settings.max_cpu_loras,
+            "runtime_lora_updating": True,
+            "tool_call_parser": settings.tool_call_parser,
+            "reasoning_parser": settings.reasoning_parser,
+            "instance_id": _INSTANCE_ID,
+        }
+
+    def load_adapter(self, request: LoadAdapterRequest) -> None:
+        name, path = request.lora_name, Path(request.lora_path)
+        with self._lock:
+            if name == self.served_name or name in self._adapters:
+                raise HTTPException(400, f"Model {name!r} already exists; unload it before reloading.")
+            if len(self._adapters) >= self.settings.max_cpu_loras:
+                raise HTTPException(400, "Adapter registry is full; unload an adapter before loading another.")
+            if not path.is_dir():
+                raise HTTPException(404, f"Adapter directory {str(path)!r} does not exist.")
+            try:
+                config = LoraConfig.from_pretrained(str(path))
+                if config.bias != "none" or config.layer_replication:
+                    raise ValueError("LoRA must leave the base model's biases and layer layout unchanged.")
+                config.inference_mode = True
+                config.init_lora_weights = False
+                if max(config.r, *config.rank_pattern.values(), 0) > self.settings.max_lora_rank:
+                    raise ValueError(f"Adapter rank exceeds max_lora_rank={self.settings.max_lora_rank}.")
+                state = _resolve_adapter_layout(self.base, config, load_file(path / "adapter_model.safetensors"))
+                self._install_adapter(name, config, state)
+            except (OSError, ValueError, TypeError, KeyError, SafetensorError) as exc:
+                raise HTTPException(400, f"Cannot load adapter {name!r}: {exc}") from exc
+            self._adapters[name] = path
+            logger.info("Loaded adapter %s from %s", name, path)
+
+    def unload_adapter(self, name: str) -> None:
+        with self._lock:
+            if name not in self._adapters:
+                raise HTTPException(404, f"Unknown adapter {name!r}.")
+            if len(self._adapters) == 1:
+                self._peft.unload()
+                self._peft = None
+            else:
+                self._peft.delete_adapter(name)
+            del self._adapters[name]
+            logger.info("Unloaded adapter %s", name)
+
+    def tokenize(self, prompt: str) -> list[int]:
+        with self._tokenizer_lock:
+            return self.tokenizer.encode(prompt)
+
+    def detokenize(self, request: DetokenizeRequest) -> str:
+        with self._lock:
+            self._require_model_name(request.model)
+        with self._tokenizer_lock:
+            return self.tokenizer.decode(request.tokens, clean_up_tokenization_spaces=False)
+
+    def chat(self, request: ChatRequest) -> dict[str, Any]:
+        try:
+            messages = _validate_text_messages(request.messages)
+            if self.tokenizer.chat_template is None:
+                prompt_ids = self.tokenize("\n".join(message.get("content") or "" for message in messages))
+            else:
+                kwargs = dict(request.chat_template_kwargs or {})
+                if reserved := kwargs.keys() & {"return_tensors", "return_dict", "padding", "truncation"}:
+                    raise ValueError(
+                        f"These chat_template_kwargs would change the token ID response: {sorted(reserved)}."
+                    )
+                if request.reasoning_effort is not None:
+                    kwargs["reasoning_effort"] = request.reasoning_effort
+                with self._tokenizer_lock:
+                    chat = self.tokenizer.apply_chat_template(
+                        messages, tools=request.tools, tokenize=True, add_generation_prompt=True, **kwargs
+                    )
+                prompt_ids = chat["input_ids"] if not isinstance(chat, list) else chat
+        except (KeyError, TypeError, ValueError, TemplateError) as exc:
+            raise HTTPException(400, f"Cannot render chat messages: {exc}") from exc
+        self._validate_prompt(prompt_ids)
+        name = request.model if request.model is not None else self.served_name
+        top = request.top_logprobs if request.logprobs or request.return_token_ids else None
+        with self._using_model(name) as model:
+            result = self._generate(model, prompt_ids, request, top)
+        message = self._chat_message(prompt_ids, result.ids)
+        reason = "tool_calls" if result.finish_reason != "length" and message["tool_calls"] else result.finish_reason
+        choice = {"index": 0, "finish_reason": reason, "message": message, "logprobs": None}
+        if top is not None:
+            choice["logprobs"] = {
+                "content": [
+                    {
+                        "token": f"token_id:{token}",
+                        "logprob": lp,
+                        "top_logprobs": [
+                            {"token": f"token_id:{candidate}", "logprob": score}
+                            for candidate, score in (result.candidates[i].items() if top else ())
+                        ],
+                    }
+                    for i, (token, lp) in enumerate(zip(result.ids, result.logprobs, strict=True))
+                ]
+            }
+        if request.return_token_ids:
+            choice["token_ids"] = result.ids
+        return {
+            "id": f"chatcmpl-{uuid4().hex}",
+            "object": "chat.completion",
+            "model": name,
+            "prompt_token_ids": prompt_ids,
+            "choices": [choice],
+            "usage": {
+                "prompt_tokens": len(prompt_ids),
+                "completion_tokens": len(result.ids),
+                "total_tokens": len(prompt_ids) + len(result.ids),
+            },
+        }
+
+    def complete(self, request: CompletionRequest) -> dict[str, Any]:
+        prompts = request.prompt
+        if isinstance(prompts, str) or (prompts and isinstance(prompts[0], int)):
+            prompts = [prompts]
+        rows = [self.tokenize(row) if isinstance(row, str) else row for row in prompts]
+        if not rows:
+            raise HTTPException(400, "At least one prompt is required.")
+        for ids in rows:
+            self._validate_prompt(ids)
+        name = request.model if request.model is not None else self.served_name
+        choices = []
+        with self._using_model(name) as model:
+            if request.prompt_logprobs is not None:
+                if len(rows) != 1 or request.n != 1 or request.max_tokens > 1:
+                    raise HTTPException(400, "Prompt rescoring needs one prompt, n=1 and max_tokens <= 1.")
+                choices.append({"index": 0, "prompt_logprobs": self._score_prompt(model, rows[0])})
+            else:
+                for ids in rows:
+                    for _ in range(request.n):
+                        # A seed identifies the request, not a single draw shared by every returned sequence.
+                        sampling = (
+                            request.model_copy(update={"seed": (request.seed + len(choices)) % (1 << 64)})
+                            if request.seed is not None
+                            else request
+                        )
+                        result = self._generate(model, ids, sampling, sampling.logprobs)
+                        choices.append(self._completion_choice(result, len(choices), sampling.logprobs is not None))
+        return {"id": f"cmpl-{uuid4().hex}", "object": "text_completion", "model": name, "choices": choices}
+
+    def _install_adapter(self, name: str, config: LoraConfig, state: dict[str, torch.Tensor]) -> None:
+        first = self._peft is None
+        peft_model = self._peft
+        try:
+            if first:
+                peft_model = get_peft_model(self.base, config, adapter_name=name)
+            else:
+                peft_model.add_adapter(name, config)
+            expected = get_peft_model_state_dict(peft_model, adapter_name=name, save_embedding_layers=False)
+            missing = expected.keys() - state.keys()
+            unexpected = state.keys() - expected.keys()
+            wrong_shape = sorted(k for k in expected.keys() & state.keys() if expected[k].shape != state[k].shape)
+            if missing or unexpected or wrong_shape:
+                raise ValueError(
+                    f"Adapter tensors do not match {type(self.base).__name__}: missing={sorted(missing)}, "
+                    f"unexpected={sorted(unexpected)}, wrong shapes={wrong_shape}."
+                )
+            set_peft_model_state_dict(peft_model, state, adapter_name=name)
+            peft_model.eval()
+        except Exception:
+            if first and peft_model is not None:
+                peft_model.unload()
+            elif peft_model is not None and name in peft_model.peft_config:
+                peft_model.delete_adapter(name)
+            raise
+        self._peft = peft_model
+
+    def _require_model_name(self, name: str | None) -> str:
+        if name is None or name == self.served_name:
+            return self.served_name
+        if name not in self._adapters:
+            raise HTTPException(404, f"Unknown model {name!r}.")
+        return name
+
+    @contextmanager
+    def _using_model(self, name: str) -> Iterator[PreTrainedModel | PeftModel]:
+        with self._lock, torch.inference_mode():
+            self._require_model_name(name)
+            if self._peft is None:
+                yield self.base
+            elif name == self.served_name:
+                with self._peft.disable_adapter():
+                    yield self._peft
+            else:
+                self._peft.set_adapter(name)
+                yield self._peft
+
+    def _validate_prompt(self, ids: list[int]) -> None:
+        if not ids or len(ids) > self.settings.max_model_len:
+            raise HTTPException(400, f"Prompt must contain 1 to {self.settings.max_model_len} tokens.")
+        if any(not 0 <= token < self._vocab_size for token in ids):
+            raise HTTPException(400, f"Prompt token IDs must be in [0, {self._vocab_size}).")
+
+    def _generate(
+        self, model: PreTrainedModel | PeftModel, prompt: list[int], request: SamplingRequest, top_logprobs: int | None
+    ) -> Generation:
+        stop = set(request.stop_token_ids or ())
+        for value in (self.tokenizer.eos_token_id, self.base.generation_config.eos_token_id):
+            if isinstance(value, int):
+                stop.add(value)
+            elif value is not None:
+                stop.update(value)
+        max_tokens = min(request.max_tokens, self.settings.max_model_len - len(prompt))
+        if not max_tokens:
+            return Generation([], "length", [], [])
+        sampler = RolloutSampler(request, top_logprobs, self.base.device)
+        native_sample = request.temperature > 0 and request.seed is None
+        config = GenerationConfig(
+            max_new_tokens=max_tokens,
+            do_sample=native_sample,
+            top_k=0 if native_sample else None,
+            eos_token_id=sorted(stop) or None,
+            pad_token_id=self.tokenizer.pad_token_id,
+        )
+        ids = torch.tensor([prompt], device=self.base.device)
+        sequences = model.generate(
+            input_ids=ids,
+            attention_mask=torch.ones_like(ids),
+            generation_config=config,
+            logits_processor=LogitsProcessorList([sampler]),
+        )
+        return sampler.finish(sequences, len(prompt), stop)
+
+    def _score_prompt(self, model: PreTrainedModel | PeftModel, prompt: list[int]) -> list[dict | None]:
+        ids = torch.tensor([prompt], device=self.base.device)
+        logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits[0, :-1]
+        # Keep the fp32 normalization workspace bounded even when scoring a long prompt.
+        selected = [
+            chunk.float().log_softmax(-1).gather(-1, tokens[:, None]).squeeze(-1)
+            for chunk, tokens in zip(logits.split(256), ids[0, 1:].split(256), strict=True)
+        ]
+        scores = torch.cat(selected).tolist()
+        return [
+            None,
+            *(
+                {str(token): {"logprob": score, "rank": 1, "decoded_token": ""}}
+                for token, score in zip(prompt[1:], scores, strict=True)
+            ),
+        ]
+
+    def _chat_message(self, prompt: list[int], completion: list[int]) -> dict[str, Any]:
+        tools = self.settings.tool_call_parser == "inkling"
+        reasoning = self.settings.reasoning_parser == "inkling"
+        if tools or reasoning:
+            raw = self.tokenizer.decode(completion, clean_up_tokenization_spaces=False)
+            if completion:
+                suffix = self.tokenizer.decode(prompt[-16:], clean_up_tokenization_spaces=False)
+                for prefix in (
+                    _INKLING_MESSAGE + _INKLING_THINKING,
+                    _INKLING_MESSAGE + _INKLING_TEXT,
+                    _INKLING_MESSAGE,
+                ):
+                    if suffix.endswith(prefix):
+                        raw = prefix + raw
+                        break
+            if _INKLING_BLOCK.search(raw):
+                return parse_inkling_message(raw, parse_tools=tools, parse_reasoning=reasoning)
+        return {
+            "role": "assistant",
+            "content": self.tokenizer.decode(completion, skip_special_tokens=True, clean_up_tokenization_spaces=False),
+            "reasoning_content": "",
+            "tool_calls": [],
+        }
+
+    def _completion_choice(self, result: Generation, index: int, logprobs: bool) -> dict[str, Any]:
+        return {
+            "index": index,
+            "text": self.tokenizer.decode(result.ids, skip_special_tokens=True, clean_up_tokenization_spaces=False),
+            "token_ids": result.ids,
+            "finish_reason": result.finish_reason,
+            "logprobs": {
+                "token_logprobs": result.logprobs,
+                "tokens": [f"token_id:{token}" for token in result.ids],
+                "top_logprobs": [
+                    {f"token_id:{token}": lp for token, lp in candidates.items()} for candidates in result.candidates
+                ],
+            }
+            if logprobs
+            else None,
+        }
+
+
+def build_app(server: RolloutServer) -> FastAPI:
+    app = FastAPI()
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/v1/models")
+    def models() -> dict[str, Any]:
+        return {"object": "list", "data": server.model_cards()}
+
+    app.get("/server_info")(server.server_info)
+    app.post("/v1/chat/completions")(server.chat)
+    app.post("/v1/completions")(server.complete)
+
+    @app.post("/tokenize")
+    def tokenize(request: TokenizeRequest) -> dict[str, list[int]]:
+        return {"tokens": server.tokenize(request.prompt)}
+
+    @app.post("/detokenize")
+    def detokenize(request: DetokenizeRequest) -> dict[str, str]:
+        return {"prompt": server.detokenize(request)}
+
+    @app.post("/v1/load_lora_adapter")
+    def load_adapter(request: LoadAdapterRequest) -> dict[str, str]:
+        server.load_adapter(request)
+        return {"status": "ok"}
+
+    @app.post("/v1/unload_lora_adapter")
+    def unload_adapter(request: AdapterRequest) -> dict[str, str]:
+        server.unload_adapter(request.lora_name)
+        return {"status": "ok"}
+
+    return app
+
+
+def load_server(settings: ServerSettings) -> RolloutServer:
+    config = AutoConfig.from_pretrained(settings.model)
+    apply_inkling2_patches()
+    loader = (
+        AutoModelForImageTextToText
+        if type(config) in AutoModelForImageTextToText._model_mapping
+        or getattr(config, "text_config", None) is not None
+        else AutoModelForCausalLM
+    )
+    device = settings.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = loader.from_pretrained(
+        settings.model,
+        config=config,
+        dtype=_DTYPES[settings.dtype],
+        device_map={"": device},
+        attn_implementation=settings.attn_implementation,
+    )
+    finalize_loaded_model(model)
+    tokenizer = AutoTokenizer.from_pretrained(settings.model)
+    if settings.pad_token is not None:
+        if settings.pad_token not in tokenizer.get_vocab():
+            raise ValueError(f"Pad token {settings.pad_token!r} is not in the tokenizer vocabulary.")
+        tokenizer.pad_token = settings.pad_token
+    elif tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token or tokenizer.bos_token or tokenizer.unk_token
+    return RolloutServer(settings, model, tokenizer)
+
+
+def main() -> None:
+    defaults = ServerSettings(model="")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--served-model-name")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--dtype", choices=_DTYPES, default=defaults.dtype)
+    parser.add_argument("--device", default=defaults.device)
+    parser.add_argument("--attn-implementation")
+    parser.add_argument("--max-model-len", type=int, default=defaults.max_model_len)
+    parser.add_argument("--max-lora-rank", type=int, default=defaults.max_lora_rank)
+    parser.add_argument(
+        "--max-loras",
+        type=int,
+        default=defaults.max_loras,
+        help="Batch capacity flag; requests use one adapter at a time.",
+    )
+    parser.add_argument(
+        "--max-cpu-loras",
+        type=int,
+        default=defaults.max_cpu_loras,
+        help="Loaded adapter limit; PEFT keeps them on the model device.",
+    )
+    parser.add_argument("--tool-call-parser", choices=("inkling", "none"), default=defaults.tool_call_parser)
+    parser.add_argument("--reasoning-parser", choices=("inkling", "none"), default=defaults.reasoning_parser)
+    parser.add_argument("--pad-token")
+    args = vars(parser.parse_args())
+    host, port = args.pop("host"), args.pop("port")
+    for bound in ("max_model_len", "max_lora_rank", "max_loras", "max_cpu_loras"):
+        if args[bound] <= 0:
+            parser.error(f"--{bound.replace('_', '-')} must be positive")
+    if args["max_loras"] > args["max_cpu_loras"]:
+        parser.error("--max-loras must not exceed --max-cpu-loras")
+    uvicorn.run(build_app(load_server(ServerSettings(**args))), host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()

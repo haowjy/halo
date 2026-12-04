@@ -1,0 +1,243 @@
+"""HTTP and log-probability checks for the Transformers rollout server."""
+
+import json
+import math
+from copy import deepcopy
+
+import pytest
+import torch
+from fastapi.testclient import TestClient
+from peft import LoraConfig, get_peft_model
+from safetensors.torch import load_file, save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
+
+from scripts.inference.transformers_rollout_server import (
+    ServerSettings,
+    build_app,
+    load_server,
+    parse_inkling_message,
+)
+from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+
+pytestmark = pytest.mark.cpu
+
+
+@pytest.fixture
+def rollout(tmp_path):
+    torch.manual_seed(13)
+    model = tiny_family_model(TINY_MOE_VLM_FAMILIES["inkling2_loop"]).eval()
+    model.save_pretrained(tmp_path)
+    vocab = {"<pad>": 0, "<unk>": 1, "The": 2, "capital": 3, "of": 4, "France": 5, "is": 6, "Paris": 7}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>")
+    tokenizer.save_pretrained(tmp_path)
+    server = load_server(ServerSettings(model=str(tmp_path), served_model_name="mini", dtype="float32", device="cpu"))
+    with TestClient(build_app(server)) as client:
+        yield client, model
+
+
+def _score(client, name, tokens):
+    response = client.post(
+        "/v1/completions", json={"model": name, "prompt": tokens, "prompt_logprobs": 0, "max_tokens": 1}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["choices"][0]["prompt_logprobs"]
+
+
+def _direct(model, tokens):
+    ids = torch.tensor([tokens])
+    with torch.inference_mode():
+        logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits[0, :-1]
+        return logits.float().log_softmax(-1).gather(1, ids[0, 1:, None]).squeeze(-1).tolist()
+
+
+def _echoed_logs(scores, tokens):
+    assert len(scores) == len(tokens)
+    assert scores[0] is None
+    return [score[str(token)]["logprob"] for score, token in zip(scores[1:], tokens[1:], strict=True)]
+
+
+def test_inkling_loop_rollout_and_adapter_parity(rollout, tmp_path):
+    client, model = rollout
+    assert client.get("/health").json() == {"status": "ok"}
+    base_card = {"id": "mini", "object": "model", "parent": None, "max_model_len": 32768}
+    assert client.get("/v1/models").json() == {"object": "list", "data": [base_card]}
+    info = client.get("/server_info").json()
+    assert info["backend"] == "transformers"
+    assert info["model_type"] == "inkling2_loop"
+    assert info["runtime_lora_updating"] is True
+    assert info["instance_id"] == client.get("/server_info").json()["instance_id"]
+
+    prompt = "The capital of France is"
+    tokens = client.post("/tokenize", json={"prompt": prompt}).json()["tokens"]
+    assert client.post("/detokenize", json={"model": "mini", "tokens": tokens}).json() == {"prompt": prompt}
+    base = _echoed_logs(_score(client, "mini", tokens), tokens)
+    assert base == pytest.approx(_direct(model, tokens), abs=1e-4, rel=0)
+
+    body = {
+        "model": "mini",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 3,
+        "seed": 3,
+        "logprobs": True,
+        "top_logprobs": 2,
+        "return_token_ids": True,
+    }
+    chat = client.post("/v1/chat/completions", json=body)
+    assert chat.status_code == 200, chat.text
+    chat = chat.json()
+    assert chat["prompt_token_ids"] == tokens
+    choice = chat["choices"][0]
+    entries = choice["logprobs"]["content"]
+    assert len(entries) == len(choice["token_ids"]) == chat["usage"]["completion_tokens"] == 3
+    for entry, token in zip(entries, choice["token_ids"], strict=True):
+        assert entry["token"] == f"token_id:{token}"
+        assert math.isfinite(entry["logprob"])
+    assert choice["finish_reason"] == "length"
+    assert [entry["logprob"] for entry in entries] == pytest.approx(
+        _direct(model, tokens + choice["token_ids"])[len(tokens) - 1 :], abs=1e-4, rel=0
+    )
+
+    adapter = get_peft_model(
+        deepcopy(model), LoraConfig(r=2, lora_alpha=3, target_modules=["q_proj.linear", "o_proj.linear"])
+    ).eval()
+    with torch.no_grad():
+        for name, tensor in adapter.named_parameters():
+            if ".lora_B." in name:
+                tensor.normal_(std=0.75)
+    adapter_path = tmp_path / "adapter"
+    adapter.save_pretrained(adapter_path)
+    load = {"lora_name": "policy", "lora_path": str(adapter_path)}
+    response = client.post("/v1/load_lora_adapter", json=load)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+    assert client.get("/v1/models").json()["data"] == [base_card, {**base_card, "id": "policy", "parent": "mini"}]
+    adapted = _echoed_logs(_score(client, "policy", [tokens]), tokens)
+    assert adapted == pytest.approx(_direct(adapter, tokens), abs=1e-4, rel=0)
+    assert max(abs(a - b) for a, b in zip(base, adapted, strict=True)) > 1e-4
+    assert _echoed_logs(_score(client, "mini", tokens), tokens) == base
+    weights = adapter_path / "adapter_model.safetensors"
+    state = load_file(weights)
+    # This is the checkpoint layout used by Halo's directory sync, rather than PEFT's module layout.
+    hub_state = {
+        key.replace(".language_model.", ".llm.")
+        .replace(".self_attn.q_proj.linear.", ".attn.wq_du.")
+        .replace(".self_attn.o_proj.linear.", ".attn.wo_ud."): value
+        for key, value in state.items()
+    }
+    bad_key = next(iter(hub_state)).replace(".layers.", ".bogus_layers.")
+    save_file({**hub_state, bad_key: next(iter(hub_state.values())).clone()}, weights)
+    rejected = client.post("/v1/load_lora_adapter", json={**load, "lora_name": "next-policy"})
+    assert rejected.status_code == 400
+    assert bad_key in rejected.json()["detail"]
+    save_file(hub_state, weights)
+    response = client.post("/v1/load_lora_adapter", json={**load, "lora_name": "next-policy"})
+    assert response.status_code == 200, response.text
+    assert client.post("/v1/unload_lora_adapter", json={"lora_name": "policy"}).json() == {"status": "ok"}
+    assert _echoed_logs(_score(client, "next-policy", tokens), tokens) == adapted
+    assert client.post("/v1/unload_lora_adapter", json={"lora_name": "next-policy"}).json() == {"status": "ok"}
+    assert client.get("/v1/models").json()["data"] == [base_card]
+    assert (
+        client.post(
+            "/v1/completions", json={"model": "policy", "prompt": tokens, "prompt_logprobs": 0, "max_tokens": 1}
+        ).status_code
+        == 404
+    )
+    assert _echoed_logs(_score(client, "mini", tokens), tokens) == base
+
+
+def test_sampler_preflight_and_online_completion(rollout):
+    client, _ = rollout
+    prompt = "The capital of France is"
+
+    def top_for(route, body, **sampling):
+        response = client.post(route, json={"model": "mini", "max_tokens": 1, "seed": 0, **body, **sampling})
+        assert response.status_code == 200, response.text
+        logprobs = response.json()["choices"][0]["logprobs"]
+        if route == "/v1/completions":
+            return sorted(logprobs["top_logprobs"][0].values(), reverse=True)
+        return [entry["logprob"] for entry in logprobs["content"][0]["top_logprobs"]]
+
+    for route, body in (
+        ("/v1/completions", {"prompt": prompt, "logprobs": 2}),
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": prompt}], "logprobs": True, "top_logprobs": 2},
+        ),
+    ):
+        base, hot, nucleus = (
+            top_for(route, body, temperature=1),
+            top_for(route, body, temperature=2),
+            top_for(route, body, temperature=1, top_p=0.5),
+        )
+        gap = base[0] - base[1]
+        assert gap > 0
+        assert hot[0] - hot[1] == pytest.approx(gap / 2, abs=1e-6)
+        assert nucleus == base
+
+    result = client.post(
+        "/v1/completions",
+        json={"prompt": [prompt, "Paris"], "max_tokens": 1, "logprobs": 1, "temperature": 0, "n": 2},
+    )
+    assert result.status_code == 200, result.text
+    choices = result.json()["choices"]
+    assert [choice["index"] for choice in choices] == [0, 1, 2, 3]
+    for choice in choices:
+        (token,) = choice["token_ids"]
+        assert choice["logprobs"]["tokens"] == [f"token_id:{token}"]
+        assert math.isfinite(choice["logprobs"]["token_logprobs"][0])
+    stopped = client.post(
+        "/v1/completions",
+        json={"prompt": prompt, "max_tokens": 4, "temperature": 0, "stop_token_ids": choices[0]["token_ids"]},
+    ).json()["choices"][0]
+    assert stopped["token_ids"] == choices[0]["token_ids"]
+    assert stopped["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize(
+    ("blocks", "reasoning", "content", "names"),
+    [
+        (
+            [
+                "<|content_thinking|>Need the first chapter",
+                "<|content_text|>I'll read it.",
+                'read_file<|content_invoke_tool_json|>{"name":"read_file","args":{"path":"ch1.md"}}',
+            ],
+            "Need the first chapter",
+            "I'll read it.",
+            ["read_file"],
+        ),
+        (
+            [
+                'read_file<|content_invoke_tool_json|>{"name":"read_file","args":{"path":"ch1.md"}}',
+                'list_files<|content_invoke_tool_json|>{"name":"list_files","args":{}}',
+            ],
+            "",
+            "",
+            ["read_file", "list_files"],
+        ),
+        (["<|content_thinking|>Not done"], "Not done", "", []),
+        (
+            ["<|content_text|>Opening it.", 'read_file<|content_invoke_tool_json|>{"name":"read_file","args":{'],
+            "",
+            "Opening it.",
+            [],
+        ),
+    ],
+)
+def test_parse_inkling_message(blocks, reasoning, content, names):
+    raw = "<|end_message|>".join(f"<|message_model|>{block}" for block in blocks)
+    if not raw.endswith("{"):
+        raw += "<|end_message|><|content_model_end_sampling|>"
+    message = parse_inkling_message(raw)
+    assert message["reasoning_content"] == reasoning
+    assert message["content"] == content
+    assert [call["function"]["name"] for call in message["tool_calls"]] == names
+    for index, call in enumerate(message["tool_calls"]):
+        assert call["id"] == f"call_{index}"
+        assert call["type"] == "function"
+        assert json.loads(call["function"]["arguments"]) == ({"path": "ch1.md"} if index == 0 else {})
