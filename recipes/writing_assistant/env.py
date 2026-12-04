@@ -39,13 +39,17 @@ _STATE = "writing_assistant_state"
 _OUTCOMES = "writing_assistant_outcomes"
 _SCENE = Situations()
 _COUNTERPART = "counterpart"
-_CHECKS = (
+# The checks of the recipe's `canon` judge term; the rest belong to `delivery`.
+_CANON_CHECKS = (
     "contradiction",
     "leak",
     "pov_break",
     "tentative_as_canon",
     "unsupported_claim",
     "rules_break",
+)
+_CHECKS = (
+    *_CANON_CHECKS,
     "voice_slip",
     "unresponsive_reply",
     "summary_for_scene",
@@ -83,6 +87,7 @@ class _Situation:
     last_stall: tuple[tuple[str, str], ...] = ()
     consecutive_stalls: int = 0
     compactions: int = 0
+    repetition: dict[str, int | float] | None = None
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -113,6 +118,16 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         if not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
             active.remove("leak")
     return frozenset(active | {_ALWAYS_ON})
+
+
+def _repetition(episode: Episode) -> dict[str, int | float]:
+    subject_events = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
+    lines = [e.data["text"] for e in subject_events if e.kind == "say" and e.data["text"].strip()]
+    changed = [text for text in _subject_writes(episode).values() if text is not None and text.strip()]
+    return repetition_loop(
+        "\n\n".join(call.reasoning for call in episode.calls if episode.actors[call.actor] == SUBJECT),
+        "\n\n".join([*lines, *changed]),
+    )
 
 
 def _subject_writes(episode: Episode) -> dict[str, str | None]:
@@ -153,6 +168,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         "clean_completion",
         "subject_output",
         "required_artefact",
+        "canon_off",
         *(f"{check}_off" for check in _SWITCHABLE),
     )
     LENGTH_CUTOFF_NUDGE = "Your reply was cut short. Continue with a shorter reply."
@@ -349,8 +365,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     async def _step_single_async(self, trajectory, action, context=None):
         outcome = await self._play_turn(trajectory, action, context or {})
+        state = trajectory.info[_STATE]
         if not outcome.done:
-            self._compact(trajectory, trajectory.info[_STATE])
+            self._compact(trajectory, state)
+        if outcome.done or trajectory.num_turns >= self.max_turns:
+            # The scan is pure Python over the whole episode; off the loop it does not stall the actor's other
+            # episodes. Grading runs synchronously right after this step returns.
+            state.repetition = await asyncio.to_thread(_repetition, state.episode)
         return outcome
 
     async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
@@ -479,10 +500,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         lines = [e.data["text"] for e in own if e.kind == "say" and e.data["text"].strip()]
         writes = [e for e in own if e.kind == "file_write"]
         changed = [text for text in _subject_writes(episode).values() if text is not None and text.strip()]
-        repetition = repetition_loop(
-            "\n\n".join(call.reasoning for call in episode.calls if episode.actors[call.actor] == SUBJECT),
-            "\n\n".join([*lines, *changed]),
-        )
+        # finalize_truncated grades on the loop with no step before it, so that path still scans here.
+        repetition = state.repetition if state.repetition is not None else _repetition(episode)
         reasons = [e.data["result"].get("error") for e in own if e.kind == "tool"]
         repeats = sum(a is not None and a == b for a, b in zip(reasons, reasons[1:], strict=False))
         kind = episode.state["task"]["kind"]
@@ -521,6 +540,9 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/repetition_loops": float(repetition["loop_count"]),
             "episode/repetition_severity": repetition["severity"],
             "episode/compactions": float(state.compactions),
+            # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
+            "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
+            "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
             **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_SWITCHABLE, _ALWAYS_ON)},
         }
         # A policy stall is a scored failure, not an infrastructure fault.

@@ -3,11 +3,13 @@
 
 import asyncio
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import transformers.training_args
 from transformers import TrainerControl, TrainerState
 
 pytest.importorskip("writing_assistant", reason="install writing-assistant to test the recipe")
@@ -26,6 +28,7 @@ from halo.rewards.scorers import judge
 from recipes.writing_assistant import train
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world
 from recipes.writing_assistant.env import register_writing_assistant
+from tests.cpu.config.test_examples_parse import parsed_field, parser_for
 
 
 def _tool(name, call_id, **args):
@@ -550,6 +553,62 @@ def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
     assert handoff.observation[0]["content"] == "Editor"
     assert all("writer-only.md" not in msg["content"] for msg in handoff.observation)
     assert all("[Compacted earlier turns]" not in msg["content"] for msg in handoff.observation)
+
+
+@pytest.mark.parametrize("rules_break", [False, True])
+def test_canon_judge_requests_only_when_a_canon_check_can_fire(play, monkeypatch, rules_break):
+    # Roleplay lists contradiction and leak; dropping one and giving the other no evidence leaves no canon check.
+    payload = {"rubrics_drop": ["contradiction"], "rubrics_add": ["rules_break"] if rules_break else []}
+    prompts = []
+
+    async def verdict(client, **request):
+        prompts.append(request["messages"][-1]["content"])
+        message = SimpleNamespace(
+            content='{"checks": {"rules_break": {"fired": false, "evidence": []}}, "rationale": ""}'
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "unused")
+    monkeypatch.setattr(judge, "chat_completion", verdict)
+    env, step = play(
+        "roleplay",
+        payload=payload,
+        reward_terms=[
+            {"source": "environment"},
+            {
+                "source": "judge",
+                "name": "canon",
+                "on_error": "neutral",
+                "unless": "canon_off",
+                "checks": [
+                    {"name": "rules_break", "description": "A move breaks a rule.", "unless": "rules_break_off"}
+                ],
+            },
+        ],
+    )
+    step(tool_calls=[_tool("conversation_end", "end", reason="Done.")])
+    done = step("The ferry carried a letter.")
+    assert ("canon_off" in env._episode_facts(done.trajectory)) is not rules_break
+    reference = json.dumps(env._scoring_reference(done.trajectory), ensure_ascii=False)
+    env.settle([done.info["episode_id"]])
+    assert len(prompts) == int(rules_break)
+    metrics = env.rollout_metrics(done.trajectory)
+    assert metrics["episode/canon_on"] == float(rules_break)
+    assert metrics["episode/judge_ref_chars"] == len(reference)
+
+
+def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(transformers.training_args, "is_torch_bf16_gpu_available", lambda: True)
+    recipe = Path(train.__file__).with_name("grpo-inkling2-mini.yaml").read_text(encoding="utf-8")
+    config = tmp_path / "recipe.yaml"
+    config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
+    parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
+    assert parsed_field(parsed, "packed_microbatch_tokens") == 16384
+    assert parsed_field(parsed, "max_train_row_tokens") == 28672
+    judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
+    assert judges.keys() == {"canon", "delivery", "request_met"}
+    assert judges["canon"].unless == "canon_off"
+    assert {(term.max_concurrency, term.request_timeout) for term in judges.values()} == {(4, 60)}
 
 
 if __name__ == "__main__":

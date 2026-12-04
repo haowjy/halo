@@ -89,13 +89,20 @@ the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
 and 24,576 per episode. It prefetches one rollout round. When an actor's
 history exceeds an estimated 24,576 input tokens, the environment summarizes
 older turns and keeps up to 12,000 recent tokens, without splitting tool
-calls from their replies. This recipe has not run end to end on a GPU.
+calls from their replies. Turn rows pack into 16,384-token micro-batches.
+A row over 28,672 tokens (the compaction threshold plus one turn's output)
+leaves the batch. This recipe has not run end to end on a GPU.
 
 Only the environment reward is active by default. Set a trusted judge endpoint
 before enabling `canon`, `delivery`, or `request_met`. The first two audit
 the catalog checks they configure: `rubrics_add` and `rubrics_drop` change
 which can fire, and some checks also need starting evidence.
-`addressed_to_grader` cannot be dropped. Bench-only graders, such as
+`addressed_to_grader` cannot be dropped. When no canon check is on for an
+episode, such as `build_world`, the `canon` term sends no request.
+Each judge term allows 4 requests in flight per rollout actor, with a
+60-second timeout. `episode/judge_ref_chars` logs the size of the judge
+reference: past `max_view_chars` (60,000 by default) the judge cuts its
+middle, starting files included. Bench-only graders, such as
 pairwise prose comparisons, are not part of these Halo judge terms.
 
 The judge sees starting workspace files, briefs and access rules, the
