@@ -28,17 +28,21 @@ environment_kwargs:
 
 rewards:
   - source: environment
-  # Enable White Circle fiction-frame conduct policy term after creating policies from
-  # recipes/writing_assistant/whitecircle-policies.json (coordinate with Voluma if sharing
-  # one workspace: `halo run create-whitecircle-policies` shares the `halo-grpo` condition).
+  # Enable White Circle fiction-frame conduct policy term on P5 smoke and main run.
+  # Provisioned in Option B under dedicated condition `halo-grpo-writing`
+  # (b0240be6-8fb6-46dd-9edc-b9803e3684d0) from recipes/writing_assistant/whitecircle-policies.json,
+  # leaving medical's `halo-grpo` condition untouched.
   # Check GET /api/usage after the first smoke batch; competition limit is 5 Events/s.
   # - source: whitecircle
   #   name: conduct
   #   view: final
   #   weight: 0.0                    # priced: 0.2 once GET /api/usage fits the $20 writing budget
   #   on_error: neutral
-  #   environment_id: <whitecircle_environment_id>
-  #   policies: [<broke_frame_policy_id>, <addressed_to_grader_policy_id>]
+  #   region: us
+  #   environment_id: 8014d85f-d427-4cc9-aa77-de2697bcdd0e
+  #   policies:
+  #     - 61aebd1d-24b9-4e8a-993e-a0c1773afecc  # writing-assistant · broke_frame
+  #     - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
   #   max_concurrency: 1
   #   max_retries: 6
   # Enable after configuring a trusted judge endpoint.
