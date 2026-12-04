@@ -2,10 +2,17 @@
 
 import json
 import math
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
+from threading import Barrier, Thread
+from time import monotonic, sleep
 
+import httpx
 import pytest
 import torch
+import uvicorn
 from fastapi.testclient import TestClient
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
@@ -67,7 +74,9 @@ def test_cuda_attention_selection_on_load(checkpoint, monkeypatch, requested):
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
     try:
         torch.set_float32_matmul_precision("high")
-        server = load_server(ServerSettings(model=str(path), dtype="float32", attn_implementation=requested))
+        server = load_server(
+            ServerSettings(model=str(path), dtype="float32", attn_implementation=requested, use_grouped_gemm=False)
+        )
     finally:
         torch.set_float32_matmul_precision(previous)
     expected = "eager" if requested == "eager" else "inkling2_relative_flex"
@@ -95,17 +104,182 @@ def _score(client, name, tokens):
     return response.json()["choices"][0]["prompt_logprobs"]
 
 
-def _direct(model, tokens):
+def _direct_logprobs(model, tokens, temperature=1.0):
     ids = torch.tensor([tokens])
     with torch.inference_mode():
         logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits[0, :-1]
-        return logits.float().log_softmax(-1).gather(1, ids[0, 1:, None]).squeeze(-1).tolist()
+        return (logits.float() / (temperature or 1)).log_softmax(-1)
+
+
+def _direct(model, tokens):
+    return _direct_logprobs(model, tokens).gather(1, torch.tensor(tokens[1:])[:, None]).squeeze(-1).tolist()
 
 
 def _echoed_logs(scores, tokens):
     assert len(scores) == len(tokens)
     assert scores[0] is None
     return [score[str(token)]["logprob"] for score, token in zip(scores[1:], tokens[1:], strict=True)]
+
+
+def _save_adapter(model, path):
+    adapter = get_peft_model(
+        deepcopy(model), LoraConfig(r=2, lora_alpha=3, target_modules=["q_proj.linear", "o_proj.linear"])
+    ).eval()
+    with torch.no_grad():
+        for name, tensor in adapter.named_parameters():
+            if ".lora_B." in name:
+                tensor.normal_(std=0.75)
+    adapter.save_pretrained(path)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    ("device", "enabled", "supported", "wraps"),
+    [
+        ("cuda:1", True, True, True),
+        ("cuda:1", False, True, False),
+        ("cuda:1", True, False, False),
+        ("cpu", True, True, False),
+    ],
+)
+def test_grouped_gemm_on_load(checkpoint, monkeypatch, device, enabled, supported, wraps):
+    path, model = checkpoint
+    calls = []
+
+    def apply_layers(base, config):
+        assert base is model
+        calls.append(config)
+        return base
+
+    monkeypatch.setattr(AutoModelForImageTextToText, "from_pretrained", lambda *a, **kw: model)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(transformers_rollout_server, "supports_grouped_mm", lambda: supported)
+    monkeypatch.setattr(transformers_rollout_server, "apply_ep_layers", apply_layers)
+    load_server(
+        ServerSettings(
+            model=str(path), device=device, dtype="float32", attn_implementation="eager", use_grouped_gemm=enabled
+        )
+    )
+    if wraps:
+        (config,) = calls
+        assert config.ep_size == config.stage_world_size == 1
+        assert config.use_grouped_gemm
+        assert config.process_group is None
+    else:
+        assert not calls
+
+
+def test_concurrent_chat_batches_match_unpadded_forwards(checkpoint, tmp_path, monkeypatch):
+    path, model = checkpoint
+    adapter_path = tmp_path / "adapter"
+    adapter = _save_adapter(model, adapter_path)
+    rollout = load_server(
+        ServerSettings(
+            model=str(path),
+            served_model_name="mini",
+            dtype="float32",
+            device="cpu",
+            max_batch_size=4,
+            batch_wait_ms=100,
+        )
+    )
+    sizes = []
+
+    def track_generate(generate):
+        def run(*args, **kwargs):
+            sizes.append(len(kwargs["input_ids"]))
+            return generate(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(rollout.base, "generate", track_generate(rollout.base.generate))
+    server = uvicorn.Server(uvicorn.Config(build_app(rollout), access_log=False, log_level="warning"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = monotonic() + 10
+            while not server.started and monotonic() < deadline:
+                sleep(0.01)
+            assert server.started
+            with httpx.Client(base_url=url, timeout=10) as client:
+                rows = [
+                    ("The capital of", 0.0, {"repetition_penalty": 1.5}),
+                    ("The capital of France is Paris Paris", 0.7, {"top_k": 8}),
+                    ("Paris is France", 1.5, {"min_p": 0.2}),
+                    ("France is", 1.0, {"top_p": 0.7}),
+                ]
+                bodies = [
+                    {
+                        "model": "mini",
+                        "messages": [{"role": "user", "content": prompt}],
+                        "seed": i + 3,
+                        "temperature": temperature,
+                        "max_tokens": i + 1,
+                        "ignore_eos": True,
+                        "top_logprobs": 2,
+                        "return_token_ids": True,
+                        **filters,
+                    }
+                    for i, (prompt, temperature, filters) in enumerate(rows)
+                ]
+                expected_ids = [rollout.tokenize(prompt) for prompt, _, _ in rows]
+
+                def chat(body):
+                    return client.post("/v1/chat/completions", json=body).raise_for_status().json()
+
+                baseline = [chat(body)["choices"][0]["token_ids"] for body in bodies]
+                bodies[0].update(max_tokens=4, stop_token_ids=baseline[0])
+
+                def burst():
+                    barrier = Barrier(len(bodies))
+
+                    def request(body):
+                        barrier.wait(timeout=5)
+                        return chat(body)
+
+                    sizes.clear()
+                    with ThreadPoolExecutor(max_workers=len(bodies)) as executor:
+                        responses = list(executor.map(request, bodies))
+                    assert len({response["id"] for response in responses}) == len(bodies)
+                    for body, response, prompt in zip(bodies, responses, expected_ids, strict=True):
+                        choice = response["choices"][0]
+                        tokens = choice["token_ids"]
+                        entries = choice["logprobs"]["content"]
+                        assert response["model"] == body["model"]
+                        assert response["prompt_token_ids"] == prompt
+                        stopped = "stop_token_ids" in body
+                        assert len(entries) == len(tokens) == (1 if stopped else body["max_tokens"])
+                        assert choice["finish_reason"] == ("stop" if stopped else "length")
+                        reference = adapter if body["model"] == "policy" else model
+                        logits = _direct_logprobs(reference, prompt + tokens, body["temperature"])[len(prompt) - 1 :]
+                        for entry, token, logprobs in zip(entries, tokens, logits, strict=True):
+                            assert entry["token"] == f"token_id:{token}"
+                            assert entry["logprob"] == pytest.approx(logprobs[token].item(), abs=1e-4, rel=0)
+                            values, ids = logprobs.topk(2)
+                            assert [candidate["token"] for candidate in entry["top_logprobs"]] == [
+                                f"token_id:{t}" for t in ids.tolist()
+                            ]
+                            assert [candidate["logprob"] for candidate in entry["top_logprobs"]] == pytest.approx(
+                                values.tolist(), abs=1e-4, rel=0
+                            )
+                    return [response["choices"][0]["token_ids"] for response in responses]
+
+                assert burst() == baseline
+                assert sizes == [4]
+
+                client.post(
+                    "/v1/load_lora_adapter", json={"lora_name": "policy", "lora_path": str(adapter_path)}
+                ).raise_for_status()
+                bodies[1]["model"] = bodies[3]["model"] = "policy"
+                burst()
+                assert sizes == [2, 2]
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive()
 
 
 def test_inkling_loop_rollout_and_adapter_parity(rollout, tmp_path):
@@ -149,15 +323,8 @@ def test_inkling_loop_rollout_and_adapter_parity(rollout, tmp_path):
         _direct(model, tokens + choice["token_ids"])[len(tokens) - 1 :], abs=1e-4, rel=0
     )
 
-    adapter = get_peft_model(
-        deepcopy(model), LoraConfig(r=2, lora_alpha=3, target_modules=["q_proj.linear", "o_proj.linear"])
-    ).eval()
-    with torch.no_grad():
-        for name, tensor in adapter.named_parameters():
-            if ".lora_B." in name:
-                tensor.normal_(std=0.75)
     adapter_path = tmp_path / "adapter"
-    adapter.save_pretrained(adapter_path)
+    adapter = _save_adapter(model, adapter_path)
     load = {"lora_name": "policy", "lora_path": str(adapter_path)}
     response = client.post("/v1/load_lora_adapter", json=load)
     assert response.status_code == 200, response.text
