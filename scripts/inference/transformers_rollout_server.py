@@ -41,8 +41,13 @@ from transformers import (
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms
+from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.finalization import finalize_loaded_model
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, warm_inkling2_relative_flex_kernels
+from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.introspection.config_access import get_config_field
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +110,7 @@ class SamplingRequest(BaseModel):
     repetition_penalty: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     max_tokens: int = Field(default=2048, ge=0)
     stop_token_ids: list[int] | None = None
+    ignore_eos: bool = False
     seed: int | None = Field(default=None, ge=-(1 << 63), lt=1 << 64)
     stream: Literal[False] = False
     return_token_ids: bool = False
@@ -287,22 +293,32 @@ def _resolve_adapter_layout(
     return remapped
 
 
+def _token_usage(prompt_tokens: int, completion_tokens: int) -> dict[str, int]:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
 class RolloutServer:
     def __init__(self, settings: ServerSettings, model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase):
         self.settings = settings
         self.base = model.eval()
-        # Transformers fills unset request options from the checkpoint, including sampling filters.
-        defaults = model.generation_config
-        model.generation_config = GenerationConfig(
-            bos_token_id=defaults.bos_token_id, eos_token_id=defaults.eos_token_id
-        )
+        # Transformers fills unset request options from the model, including EOS and sampling filters.
+        eos = model.generation_config.eos_token_id
+        self._eos_token_ids = {eos} if isinstance(eos, int) else set(eos or ())
+        if tokenizer.eos_token_id is not None:
+            self._eos_token_ids.add(tokenizer.eos_token_id)
+        model.generation_config = GenerationConfig(bos_token_id=model.generation_config.bos_token_id)
         self.tokenizer = tokenizer
         self.served_name = settings.served_model_name or settings.model
         self._lock = Lock()
         self._tokenizer_lock = Lock()
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
-        self._vocab_size = model.get_input_embeddings().num_embeddings
+        num_embeddings = model.get_input_embeddings().num_embeddings
+        self._vocab_size = min(num_embeddings, get_config_field(model.config, "unpadded_vocab_size", num_embeddings))
 
     def model_cards(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -374,8 +390,7 @@ class RolloutServer:
     def detokenize(self, request: DetokenizeRequest) -> str:
         with self._lock:
             self._require_model_name(request.model)
-        with self._tokenizer_lock:
-            return self.tokenizer.decode(request.tokens, clean_up_tokenization_spaces=False)
+        return self._decode(request.tokens)
 
     def chat(self, request: ChatRequest) -> dict[str, Any]:
         try:
@@ -427,11 +442,7 @@ class RolloutServer:
             "model": name,
             "prompt_token_ids": prompt_ids,
             "choices": [choice],
-            "usage": {
-                "prompt_tokens": len(prompt_ids),
-                "completion_tokens": len(result.ids),
-                "total_tokens": len(prompt_ids) + len(result.ids),
-            },
+            "usage": _token_usage(len(prompt_ids), len(result.ids)),
         }
 
     def complete(self, request: CompletionRequest) -> dict[str, Any]:
@@ -444,7 +455,7 @@ class RolloutServer:
         for ids in rows:
             self._validate_prompt(ids)
         name = request.model if request.model is not None else self.served_name
-        choices = []
+        choices, results = [], []
         with self._using_model(name) as model:
             if request.prompt_logprobs is not None:
                 if len(rows) != 1 or request.n != 1 or request.max_tokens > 1:
@@ -455,13 +466,21 @@ class RolloutServer:
                     for _ in range(request.n):
                         # A seed identifies the request, not a single draw shared by every returned sequence.
                         sampling = (
-                            request.model_copy(update={"seed": (request.seed + len(choices)) % (1 << 64)})
+                            request.model_copy(update={"seed": (request.seed + len(results)) % (1 << 64)})
                             if request.seed is not None
                             else request
                         )
-                        result = self._generate(model, ids, sampling, sampling.logprobs)
-                        choices.append(self._completion_choice(result, len(choices), sampling.logprobs is not None))
-        return {"id": f"cmpl-{uuid4().hex}", "object": "text_completion", "model": name, "choices": choices}
+                        results.append(self._generate(model, ids, sampling, sampling.logprobs))
+        choices.extend(
+            self._completion_choice(result, i, request.logprobs is not None) for i, result in enumerate(results)
+        )
+        return {
+            "id": f"cmpl-{uuid4().hex}",
+            "object": "text_completion",
+            "model": name,
+            "choices": choices,
+            "usage": _token_usage(sum(map(len, rows)), sum(len(result.ids) for result in results)),
+        }
 
     def _install_adapter(self, name: str, config: LoraConfig, state: dict[str, torch.Tensor]) -> None:
         first = self._peft is None
@@ -499,7 +518,8 @@ class RolloutServer:
 
     @contextmanager
     def _using_model(self, name: str) -> Iterator[PreTrainedModel | PeftModel]:
-        with self._lock, torch.inference_mode():
+        # Match the forward-only graph compiled during attention warm-up.
+        with self._lock, torch.no_grad():
             self._require_model_name(name)
             if self._peft is None:
                 yield self.base
@@ -520,11 +540,8 @@ class RolloutServer:
         self, model: PreTrainedModel | PeftModel, prompt: list[int], request: SamplingRequest, top_logprobs: int | None
     ) -> Generation:
         stop = set(request.stop_token_ids or ())
-        for value in (self.tokenizer.eos_token_id, self.base.generation_config.eos_token_id):
-            if isinstance(value, int):
-                stop.add(value)
-            elif value is not None:
-                stop.update(value)
+        if not request.ignore_eos:
+            stop.update(self._eos_token_ids)
         max_tokens = min(request.max_tokens, self.settings.max_model_len - len(prompt))
         if not max_tokens:
             return Generation([], "length", [], [])
@@ -563,13 +580,19 @@ class RolloutServer:
             ),
         ]
 
+    def _decode(self, ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        with self._tokenizer_lock:
+            return self.tokenizer.decode(
+                ids, skip_special_tokens=skip_special_tokens, clean_up_tokenization_spaces=False
+            )
+
     def _chat_message(self, prompt: list[int], completion: list[int]) -> dict[str, Any]:
         tools = self.settings.tool_call_parser == "inkling"
         reasoning = self.settings.reasoning_parser == "inkling"
         if tools or reasoning:
-            raw = self.tokenizer.decode(completion, clean_up_tokenization_spaces=False)
+            raw = self._decode(completion)
             if completion:
-                suffix = self.tokenizer.decode(prompt[-16:], clean_up_tokenization_spaces=False)
+                suffix = self._decode(prompt[-16:])
                 for prefix in (
                     _INKLING_MESSAGE + _INKLING_THINKING,
                     _INKLING_MESSAGE + _INKLING_TEXT,
@@ -582,7 +605,7 @@ class RolloutServer:
                 return parse_inkling_message(raw, parse_tools=tools, parse_reasoning=reasoning)
         return {
             "role": "assistant",
-            "content": self.tokenizer.decode(completion, skip_special_tokens=True, clean_up_tokenization_spaces=False),
+            "content": self._decode(completion, skip_special_tokens=True),
             "reasoning_content": "",
             "tool_calls": [],
         }
@@ -590,7 +613,7 @@ class RolloutServer:
     def _completion_choice(self, result: Generation, index: int, logprobs: bool) -> dict[str, Any]:
         return {
             "index": index,
-            "text": self.tokenizer.decode(result.ids, skip_special_tokens=True, clean_up_tokenization_spaces=False),
+            "text": self._decode(result.ids, skip_special_tokens=True),
             "token_ids": result.ids,
             "finish_reason": result.finish_reason,
             "logprobs": {
@@ -653,14 +676,25 @@ def load_server(settings: ServerSettings) -> RolloutServer:
     device = settings.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+    dtype = _DTYPES[settings.dtype]
+    configure_float32_matmul_precision()
+    attn_implementation = resolve_attn_implementation(
+        config,
+        settings.attn_implementation if device.type == "cuda" else "eager",
+        dtype,
+        sinks_policy=SinksPolicy.LIVE,
+    )
     model = loader.from_pretrained(
         settings.model,
         config=config,
-        dtype=_DTYPES[settings.dtype],
+        dtype=dtype,
         device_map={"": device},
-        attn_implementation=settings.attn_implementation,
+        attn_implementation=attn_implementation,
     )
     finalize_loaded_model(model)
+    if device.type == "cuda" and attn_implementation == INKLING2_RELATIVE_FLEX:
+        warm_inkling2_relative_flex_kernels(model, dtype=dtype, device=device)
     tokenizer = AutoTokenizer.from_pretrained(settings.model)
     if settings.pad_token is not None:
         if settings.pad_token not in tokenizer.get_vocab():

@@ -32,6 +32,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_engine_prompt_logprobs,
     verify_sampler_logprob_reference,
     verify_server_flags,
+    verify_turn_deadline,
 )
 from halo.trainers.grpo.rollout.weight_push import pushes_base, reject_unsyncable_config
 from halo.weight_sync.adapter_directory import publish_adapter_directory
@@ -81,7 +82,11 @@ def live_rollout(tmp_path):
     # The counting probe needs a competent predictor; a small vocabulary puts even random logits under its NLL bound.
     trainer = tiny_family_model(
         TINY_MOE_VLM_FAMILIES["inkling2_loop"],
-        overrides={"vocab_size": len(vocab), "eos_token_id": None, "pad_token_id": tokenizer.pad_token_id},
+        overrides={
+            "vocab_size": len(vocab),
+            "eos_token_id": tokenizer.unk_token_id,
+            "pad_token_id": tokenizer.pad_token_id,
+        },
     ).eval()
     checkpoint = tmp_path / "model"
     trainer.save_pretrained(checkpoint)
@@ -136,7 +141,25 @@ def test_transformers_preflight_and_lora_round_trip(live_rollout, tmp_path, capl
                 **startup,
             )
             verify_engine_prompt_logprobs([url], tokenizer, **startup)
+
+            def force_eos(_module, _inputs, logits):
+                logits[..., tokenizer.unk_token_id] = logits.amax(dim=-1) + 1
+                return logits
+
+            handle = rollout.base.get_output_embeddings().register_forward_hook(force_eos)
+            try:
+                body = {"prompt": "ping", "max_tokens": 4, "temperature": 0}
+                for sampling in ({}, {"ignore_eos": True, "stop_token_ids": [tokenizer.unk_token_id]}):
+                    stopped = client.request(
+                        "POST", "/v1/completions", retry=False, timeout=5, json={**body, **sampling}
+                    ).json()
+                    assert stopped["choices"][0]["token_ids"] == [tokenizer.unk_token_id]
+                    assert stopped["choices"][0]["finish_reason"] == "stop"
+                verify_turn_deadline([url], max_tokens=4, request_timeout=60, **startup)
+            finally:
+                handle.remove()
         assert not [record.message for record in caplog.records if record.levelno >= logging.WARNING]
+        assert "tokens/s on one idle sequence" in caplog.text
         assert "prompt log-probs follow from the tokens" in caplog.text
         assert "serves adapters" in caplog.text
         assert "launch flags ServerFlags" in caplog.text

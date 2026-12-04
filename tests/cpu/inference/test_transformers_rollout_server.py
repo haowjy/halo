@@ -12,8 +12,10 @@ from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
-from transformers import PreTrainedTokenizerFast
+from transformers import AutoModelForImageTextToText, PreTrainedTokenizerFast
 
+from halo.models.attention import selection
+from scripts.inference import transformers_rollout_server
 from scripts.inference.transformers_rollout_server import (
     ServerSettings,
     build_app,
@@ -24,7 +26,7 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 
 @pytest.fixture
-def rollout(tmp_path):
+def checkpoint(tmp_path):
     torch.manual_seed(13)
     model = tiny_family_model(TINY_MOE_VLM_FAMILIES["inkling2_loop"]).eval()
     model.save_pretrained(tmp_path)
@@ -33,9 +35,56 @@ def rollout(tmp_path):
     backend.pre_tokenizer = Whitespace()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>")
     tokenizer.save_pretrained(tmp_path)
-    server = load_server(ServerSettings(model=str(tmp_path), served_model_name="mini", dtype="float32", device="cpu"))
+    return tmp_path, model
+
+
+@pytest.fixture
+def rollout(checkpoint):
+    path, model = checkpoint
+    server = load_server(ServerSettings(model=str(path), served_model_name="mini", dtype="float32", device="cpu"))
+    assert selection.effective_attn_implementation(server.base.config) == "eager"
     with TestClient(build_app(server)) as client:
         yield client, model
+
+
+@pytest.mark.parametrize("requested", [None, "eager", "inkling2_relative_flex"])
+def test_cuda_attention_selection_on_load(checkpoint, monkeypatch, requested):
+    path, _ = checkpoint
+    from_pretrained = AutoModelForImageTextToText.from_pretrained
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(selection, "_detect_attention_impl", lambda: "sdpa")
+    monkeypatch.delenv("HALO_FP32_MATMUL_PRECISION", raising=False)
+    monkeypatch.setattr(transformers_rollout_server, "warm_inkling2_relative_flex_kernels", lambda *a, **kw: None)
+
+    def load_on_cpu(*args, **kwargs):
+        assert torch.get_float32_matmul_precision() == "highest"
+        with monkeypatch.context() as cpu:
+            cpu.setattr(torch.cuda, "is_available", lambda: False)
+            return from_pretrained(*args, **{**kwargs, "device_map": {"": "cpu"}})
+
+    monkeypatch.setattr(AutoModelForImageTextToText, "from_pretrained", load_on_cpu)
+    previous = torch.get_float32_matmul_precision()
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
+    try:
+        torch.set_float32_matmul_precision("high")
+        server = load_server(ServerSettings(model=str(path), dtype="float32", attn_implementation=requested))
+    finally:
+        torch.set_float32_matmul_precision(previous)
+    expected = "eager" if requested == "eager" else "inkling2_relative_flex"
+    assert selection.effective_attn_implementation(server.base.config) == expected
+
+
+def test_completion_rejects_padded_vocab_ids(checkpoint):
+    path, model = checkpoint
+    padded_id = model.get_input_embeddings().num_embeddings - 1
+    model.config.text_config.unpadded_vocab_size = padded_id
+    model.config.save_pretrained(path)
+    server = load_server(ServerSettings(model=str(path), dtype="float32", device="cpu"))
+    with TestClient(build_app(server)) as client:
+        bad = client.post("/v1/completions", json={"prompt": [padded_id], "max_tokens": 1})
+        assert bad.status_code == 400
+        valid = client.post("/v1/completions", json={"prompt": [padded_id - 1], "max_tokens": 1})
+        assert valid.status_code == 200, valid.text
 
 
 def _score(client, name, tokens):
@@ -182,7 +231,9 @@ def test_sampler_preflight_and_online_completion(rollout):
         json={"prompt": [prompt, "Paris"], "max_tokens": 1, "logprobs": 1, "temperature": 0, "n": 2},
     )
     assert result.status_code == 200, result.text
-    choices = result.json()["choices"]
+    result = result.json()
+    assert result["usage"] == {"prompt_tokens": 6, "completion_tokens": 4, "total_tokens": 10}
+    choices = result["choices"]
     assert [choice["index"] for choice in choices] == [0, 1, 2, 3]
     for choice in choices:
         (token,) = choice["token_ids"]
