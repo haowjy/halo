@@ -19,11 +19,11 @@ from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from tests.common.rosters import ep_layer_class_by_model_type
-from tests.common.weight_sync import StockModel, offline_client
+from tests.common.weight_sync import WEIGHT_PUSH_BACKENDS, StockModel, offline_client
 
 
 def test_registry_resolves_every_backend_and_rejects_unknown():
-    assert rollout_backends() == ["sglang", "vllm"]
+    assert rollout_backends() == ["sglang", "transformers", "vllm"]
     assert resolve_weight_sync_client("vllm") is VLLMWeightSyncClient
     assert resolve_weight_sync_client("sglang") is SGLangWeightSyncClient
     with pytest.raises(ValueError, match="Unknown rollout backend"):
@@ -38,7 +38,7 @@ def test_a_client_defined_outside_the_package_cannot_capture_a_backend_key():
         BACKEND_KEY = "vllm"
 
     assert resolve_weight_sync_client("vllm") is VLLMWeightSyncClient
-    assert rollout_backends() == ["sglang", "vllm"]
+    assert rollout_backends() == ["sglang", "transformers", "vllm"]
 
 
 def test_sglang_clients_default_to_distinct_group_names_per_server():
@@ -100,7 +100,7 @@ def test_sglang_declares_the_fused_a_proj_halves_as_one_request():
     assert VLLMWeightSyncClient.CO_LOADED_PARAM_GROUPS == (), "vLLM's layerwise reload assembles a layer itself"
 
 
-@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("backend", WEIGHT_PUSH_BACKENDS)
 def test_no_client_pause_drops_the_turns_in_flight(backend):
     """A pause that aborts in-flight turns has them re-issued from scratch, which biases each round toward the turns
     that finished before the push: the short ones. vLLM's ``keep`` freezes them, SGLang's ``retract`` requeues them

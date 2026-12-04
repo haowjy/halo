@@ -22,11 +22,12 @@ from halo.trainers.grpo.rollout.weight_push import (
     reject_unsyncable_model,
     sync_weights_to_client,
 )
-from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from halo.weight_sync.registry import resolve_weight_sync_client
 from tests.common.checkpoint_io import save_context, written_keys
 from tests.common.lora_sync_exactness import syncable_moe_families
 from tests.common.repo import REPO_ROOT
 from tests.common.weight_sync import (
+    WEIGHT_PUSH_BACKENDS,
     RecordingSender,
     Wire,
     ep_model,
@@ -149,7 +150,7 @@ def test_a_lora_push_carries_the_bias_under_its_hub_name():
         assert torch.equal(pushed[name], bias)
 
 
-@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("backend", WEIGHT_PUSH_BACKENDS)
 def test_a_gate_under_modules_to_save_pushes_the_bias_it_routes_with(backend):
     """``lora_modules_to_save: [gate]`` is a documented target: it puts PEFT's wrapper between the layer and the buffer,
     and the trainable copy behind it is the one that routes."""
@@ -169,7 +170,7 @@ def test_a_gate_under_modules_to_save_pushes_the_bias_it_routes_with(backend):
         assert name.replace(_BIAS, "gate.weight") in pushed
 
 
-@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("backend", WEIGHT_PUSH_BACKENDS)
 def test_the_bias_reaches_the_wire_of_both_engines(backend):
     """SGLang needs it less, as its loader copies name by name, and takes it as a parameter of the same name."""
     model = ep_model("bailing_moe")
@@ -200,7 +201,7 @@ def test_the_left_out_table_names_only_syncable_families():
     assert set(_LEFT_OUT_OF_THE_PUSH) <= set(syncable_moe_families())
 
 
-@pytest.mark.parametrize("backend", rollout_backends())
+@pytest.mark.parametrize("backend", WEIGHT_PUSH_BACKENDS)
 def test_a_declared_buffer_the_layer_lost_is_refused_at_construction(backend):
     """An upstream rename would otherwise raise mid-push, after the engine already took a chunk."""
     model = ep_model("bailing_moe")

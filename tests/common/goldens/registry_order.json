@@ -337,6 +337,7 @@
  },
  "weight-sync clients": {
   "sglang": "SGLangWeightSyncClient",
+  "transformers": "TransformersWeightSyncClient",
   "vllm": "VLLMWeightSyncClient"
  },
  "liger family specs": [

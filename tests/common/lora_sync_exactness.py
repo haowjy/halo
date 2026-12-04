@@ -28,7 +28,7 @@ from halo.trainers.grpo.rollout.weight_push import (
     sync_trainer_weights,
 )
 from halo.trainers.sft import DistributedSFTTrainer
-from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
+from halo.weight_sync.registry import resolve_weight_sync_client
 from tests.common.adapters import load_peft_model, mixed_targets, mixer_linear_leaves
 from tests.common.checkpoint_io import fixed_text_batch
 from tests.common.datasets import create_sft_dataset
@@ -43,6 +43,7 @@ from tests.common.tiny_models import (
     tiny_family_model,
 )
 from tests.common.weight_sync import (
+    WEIGHT_PUSH_BACKENDS,
     RecordingSender,
     as_pushed,
     folded_in_place,
@@ -81,7 +82,7 @@ DENSE_MODES = ("fsdp",)
 def syncable_ep_classes() -> set[type]:
     """Every EP family class some engine takes an online update for: declared syncable and its own ``model_type``
     unrefused by a client."""
-    clients = [resolve_weight_sync_client(backend) for backend in rollout_backends()]
+    clients = [resolve_weight_sync_client(backend) for backend in WEIGHT_PUSH_BACKENDS]
     return {
         cls
         for cls in set(ep_layer_class_by_model_type().values())
@@ -253,7 +254,7 @@ def _layout_checks(family: str, mode: str, adapters: str, unwrapped, peft_model)
     ]
     model_type = None if family in TINY_DENSE_FAMILIES else family
     admitted = []
-    for backend in rollout_backends():
+    for backend in WEIGHT_PUSH_BACKENDS:
         try:
             reject_unsyncable_model(unwrapped, backend)
             admitted.append(backend)

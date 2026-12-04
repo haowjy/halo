@@ -1,15 +1,14 @@
 # Rollout Servers
 
-A rollout server is a **separate inference container**, vLLM 0.32.0 or SGLang 0.5.22, that generates
-the rollouts during RL. The trainer sends prompts over HTTP and pushes updated weights back over a
+A rollout server generates the rollouts during RL. vLLM 0.32.0 and SGLang 0.5.22 use separate inference containers. The trainer sends prompts over HTTP and pushes updated weights back over a
 per-server NCCL group through the clients in `halo/weight_sync/`; it never imports either engine
 (ABI-incompatible stacks). Inkling 2 is served from a second vLLM tag, `halo:vllm-0.1.dev25249`, and
 takes adapters by path in place of a weight push ([Adapter sync](#adapter-sync)). [Online GRPO](../training-methods/grpo/online.md) is vLLM-only;
 [Async GRPO with Environments](../training-methods/async-grpo/README.md) selects the engine with
-`rollout_backend`. Every other server knob is engine-neutral:
+`rollout_backend`. Inkling-2-Mini serves attention LoRA through [Transformers](#transformers) without a weight push. The server addresses are configured the same way:
 
 ```yaml
-rollout_backend: vllm            # default; or sglang
+rollout_backend: vllm            # default; or sglang or transformers
 rollout_server_configs:          # one entry per server
 - url: "http://localhost:8000"
   group_port: 51216              # optional; server N defaults to rollout_group_port + N (0: kernel-assigned)
@@ -42,6 +41,26 @@ Both engines fill a sampling field a request omits from the model's `generation_
 A model default such as Qwen3.6's `top_k: 20` then never filters the distribution the trainer scores.
 
 Use vLLM unless a run needs SGLang specifically.
+
+## Transformers
+
+For Inkling-2-Mini attention LoRA, run the Transformers server in the Halo training image. Give it the
+same checkpoint directory the trainer loads, or the same Hugging Face cache snapshot of the pinned
+revision, so Halo can verify the frozen base. Set the trainer's `model_name` to the value of
+`--served-model-name`.
+
+```bash
+python -m scripts.inference.transformers_rollout_server \
+  --model <checkpoint-directory> --served-model-name inkling-mini
+```
+
+Set `rollout_backend: transformers` and `rollout_adapter_sync: true` in the trainer. Set
+`rollout_adapter_dir` to an absolute directory mounted at the same path in every server and the
+trainer. The trainer publishes each LoRA version there and the servers load it over HTTP. There is
+no NCCL weight-sync group. The server returns sampled token IDs, log-probs, and prompt IDs to the
+trainer and can rescore prompt tokens. Reasoning caps, candidate log-probs for score centering, expert
+LoRA, and routing replay are not supported. Keep the server on a trusted network: the adapter load
+route reads directories on the server's filesystem.
 
 ## Weight sync
 
@@ -279,14 +298,14 @@ lists no backend, so no engine serves it.
   server, and at the first sync of a `train()` (**First sync**). A load a server refuses names
   `rollout_adapter_dir` and the mount beside the engine's answer.
 - **Selection.** Every episode leases the newest version for its whole length and its requests send
-  `model: <model_name>:<version>` on SGLang and `model: <version>` on vLLM, so a multi-turn episode and a prefetched
+  `model: <model_name>:<version>` on SGLang and `model: <version>` on vLLM and Transformers, so a multi-turn episode and a prefetched
   round keep the version they started on. A request with no version published raises, since the engine would serve the
   base. The `isr_engine_reference` re-score names the newest version the same way.
 - **Base no push carries.** A family whose `weight_sync_refusal` is set is never pushed, and runs only on a backend
-  its spec lists in `adapter_sync_backends`: Inkling 2 (frozen NVFP4/MXFP8 experts; attention LoRA, with or without expert LoRA) on vLLM.
+  its spec lists in `adapter_sync_backends`: Inkling-2-Small on vLLM and [Inkling-2-Mini on Transformers](#transformers).
   Every server must serve the trainer's launch base from the start, by the match under **Restart**; the preflight
   skips its quantization and MoE-runner checks, and the trainer forms no weight-sync group. A server that serves
-  another base fails the sync. Inkling-2-Mini lists no backend and is refused on every one.
+  another base fails the sync.
 - **Retirement.** After each load the ranks join the versions their episodes still hold, and rank 0 unloads the
   others. An episode cancelled at its deadline can outlive its lease; SGLang's unload then waits for its request.
   On SGLang an unload frees the adapter's slot and its host copy, and GPU memory stays flat, since the adapter pool is

@@ -25,9 +25,13 @@ from halo.trainers.grpo.rollout.weight_push import _HubForwarder, gather_and_sen
 from halo.weight_sync.chunking import resolve_sync_device
 from halo.weight_sync.clients.base import WeightSyncClientBase
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
+from halo.weight_sync.registry import resolve_weight_sync_client, rollout_backends
 from tests.common.parallelism import single_process_ep_config
 from tests.common.ports import free_port
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+# The live full-weight push suites exercise the pinned NCCL server images.
+WEIGHT_PUSH_BACKENDS = tuple(key for key in rollout_backends() if resolve_weight_sync_client(key).IMAGE is not None)
 
 # ``or`` rather than an env_str default: an exported-but-empty variable passes the conftest gate, which reads it the
 # same way.

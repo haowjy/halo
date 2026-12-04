@@ -12,7 +12,7 @@ import torch
 from halo.environments.episodes.episode_keys import REWARD_COMPONENTS_KEY
 from halo.environments.episodes.messages import Trajectory
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, efforts_by_level, has_thinking_cap
-from halo.environments.rollout_config import SGLANG_BACKEND, find_reasoning_end_ids
+from halo.environments.rollout_config import VLLM_BACKEND, find_reasoning_end_ids
 from halo.environments.rollouts.engine_wire import reject_unenforceable_thinking_budget
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.models.introspection.config_access import config_model_types
@@ -105,7 +105,7 @@ class ReasoningBudgetMixin:
         """The reasoning-end ids on a capped vLLM run, else ``None``; a marker the tokenizer does not write resolves
         none, warned on the main process."""
         cfg = self.async_config
-        if cfg.rollout_backend == SGLANG_BACKEND or not self._any_episode_capped:
+        if cfg.rollout_backend != VLLM_BACKEND or not self._any_episode_capped:
             return None
         model_config = getattr(unwrap_framework_wrappers(self.model), "config", None)
         reject_unenforceable_thinking_budget(

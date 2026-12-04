@@ -152,7 +152,7 @@ class TrajectoryTokenizeMixin:
             remedy = (
                 "Run the vLLM server with --return-tokens-as-token-ids (docker-compose.vllm.yml passes it)."
                 if self._rollout_backend == VLLM_BACKEND
-                else "SGLang needs no server flag for this — the ids are requested per call, so a "
+                else "The ids are requested per call, so a "
                 "rollout that returned none usually means the engine errored or was killed mid-turn."
             )
             if self._rollout_env.rewrites_history_in_view:

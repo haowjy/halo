@@ -10,11 +10,11 @@ INFO line logged just before it names the trainer device.
 
 ## Rollout backend
 
-`rollout_backend: vllm` (default) or `sglang`.
+`rollout_backend` selects `vllm` (default), `sglang`, or [`transformers` for Inkling-2-Mini attention LoRA](../../infrastructure/rollout-servers.md#transformers).
 
 - A model the engine cannot update online is refused at construction
   ([which families each serves](../../infrastructure/rollout-servers.md#which-families-each-engine-serves)).
-- SGLang also refuses `rollout_max_thinking_tokens` ([SGLang](reasoning.md#sglang)) and
+- SGLang and Transformers refuse `rollout_max_thinking_tokens` because neither enforces it. SGLang also refuses
   [`carry_reasoning`](episodes.md#carried-reasoning).
 - TRL's `top_p`, `top_k`, `min_p`, `repetition_penalty` and `generation_kwargs` reach no sampler, so one set away
   from its TRL default is refused at trainer construction; the first four have `rollout_*` equivalents
@@ -62,7 +62,7 @@ parsers, `--moe-backend triton` and the other launch flags.
 ## Candidate log-probs
 
 `score_centering_top_k` reads candidate log-probs from an SGLang server of Halo's image, which returns them as flat
-arrays; vLLM is refused, and a startup probe refuses a server that does not return them
+arrays. Other backends are refused, and a startup probe refuses a server that does not return them
 ([Candidate log-probs](../../infrastructure/rollout-servers.md#candidate-log-probs)).
 
 ## Launching the trainer

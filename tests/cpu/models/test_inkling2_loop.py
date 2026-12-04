@@ -77,7 +77,7 @@ def test_the_family_claims_minis_spellings_and_block():
     assert INKLING2_LOOP in frozen_bank_families()
     assert INKLING2_LOOP.frozen_expert_slots == INKLING2.frozen_expert_slots
     # No engine run serves Mini's adapters, and a replayed selection would need one per pass.
-    assert INKLING2_LOOP.adapter_sync_backends == ()
+    assert INKLING2_LOOP.adapter_sync_backends == ("transformers",)
     assert not INKLING2_LOOP.supports_routing_replay
 
 
