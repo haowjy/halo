@@ -119,12 +119,15 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         if not voice_files and not any(map(_VOICE_NOTE.search, subject_briefs)):
             active.remove("voice_slip")
     if "leak" in active:
+        explicit_leak = "leak" in (payload.get("rubrics_add") or ()) or bool(payload.get("secret"))
         restricted = any(
             (readers := episode.file_readers(path)) is not None and set(readers) != episode.actors.keys()
             for path in episode.files
         )
-        if not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
+        if not explicit_leak and not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
             active.remove("leak")
+    elif payload.get("secret") and "leak" not in (payload.get("rubrics_drop") or ()):
+        active.add("leak")
     return frozenset(active | {_ALWAYS_ON})
 
 
@@ -161,6 +164,8 @@ def _check_pen_scope(
     mode = pen_scope.get("mode", "write_any")
     if mode == "read_only":
         return not writes
+    if mode == "new_file_only":
+        return all(path not in starting_files for path in writes)
     if mode == "branch_only":
         return all(path.startswith("branches/") for path in writes)
     if mode == "span_local":
@@ -814,11 +819,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if (notes := task["payload"].get("reference_notes"))
             else {}
         )
+        secret_ref = {"secret": secret} if (secret := task["payload"].get("secret")) else {}
         return {
             "kind": task["kind"],
             "request": task["payload"]["request"],
             **request_checks,
             **ref_notes,
+            **secret_ref,
             "briefs": episode.state["system_prompts"],
             "heard_by": episode.state["heard_by"],
             "actor_tools": episode.actor_tools,
