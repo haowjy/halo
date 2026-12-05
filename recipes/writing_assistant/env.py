@@ -189,6 +189,56 @@ def _check_pen_scope(
     return True
 
 
+def _check_deterministic_checks(
+    checks: dict[str, Any] | None,
+    episode: Episode,
+    lines: list[str],
+    writes: dict[str, str | None],
+) -> tuple[bool, float]:
+    """Evaluate optional Task Maker payload['deterministic_checks']. Returns (all_ok, pass_rate)."""
+    if not isinstance(checks, dict) or not checks:
+        return True, 1.0
+    deliverable = "\n".join([*lines, *(text for text in writes.values() if text)]).casefold()
+    subject_reads: set[str] = set()
+    for event in episode.events:
+        if (
+            event.kind == "tool"
+            and episode.actors.get(event.actor) == SUBJECT
+            and event.data.get("name") == "read"
+            and (res := event.data.get("result"))
+            and res.get("ok")
+            and res.get("path")
+        ):
+            subject_reads.add(str(res["path"]).lstrip("./"))
+    for actor, cast in episode.actors.items():
+        if cast == SUBJECT:
+            for path in episode.state.get("file_reads", {}).get(actor, {}):
+                subject_reads.add(str(path).lstrip("./"))
+    norm_writes = {path.lstrip("./") for path in writes}
+
+    total = 0
+    passed = 0
+    for needle in checks.get("must_contain") or ():
+        total += 1
+        if str(needle).casefold() in deliverable:
+            passed += 1
+    for needle in checks.get("must_not_contain") or ():
+        total += 1
+        if str(needle).casefold() not in deliverable:
+            passed += 1
+    for path in checks.get("must_not_read") or ():
+        total += 1
+        if str(path).lstrip("./") not in subject_reads:
+            passed += 1
+    for path in checks.get("must_leave_unchanged") or ():
+        total += 1
+        if str(path).lstrip("./") not in norm_writes:
+            passed += 1
+    if total == 0:
+        return True, 1.0
+    return passed == total, passed / total
+
+
 def _meld_prose(episode: Episode, device: str) -> dict[str, Any] | None:
     """Score subject-written prose with odeveloper/meld (MIT); returns None if no prose."""
     own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
@@ -657,6 +707,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         pen_scope = task["payload"].get("pen_scope")
         pen_mode = pen_scope.get("mode", "write_any") if isinstance(pen_scope, dict) else "write_any"
         pen_scope_ok = _check_pen_scope(pen_scope, state.starting_files, writes_map)
+        det_checks = task["payload"].get("deterministic_checks")
+        det_ok, det_rate = _check_deterministic_checks(det_checks, episode, lines, writes_map)
         complete = (
             trajectory.info[COMPLETED_KEY] and not trajectory.truncated and not trajectory.info.get("unrecovered_turn")
         )
@@ -679,7 +731,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             }
         elif kind == "rebuild_kb":
             required = rebuild_kb_delivered(episode)
-        success = (required if kind == "build_world" else complete and output and required) and pen_scope_ok
+        success = (required if kind == "build_world" else complete and output and required) and pen_scope_ok and det_ok
         meld_metrics = {}
         meld_penalty = 0.0
         if state.meld is not None:
@@ -708,6 +760,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "outcome/subject_output": float(output),
             "outcome/required_artefact": float(required),
             "outcome/pen_scope_ok": float(pen_scope_ok),
+            "outcome/deterministic_checks_ok": float(det_ok),
+            "outcome/deterministic_checks_rate": float(det_rate),
             "episode/turns": float(conv["turns"]),
             "episode/file_writes": float(len(writes)),
             "episode/subject_words": float(sum(len(line.split()) for line in lines)),
