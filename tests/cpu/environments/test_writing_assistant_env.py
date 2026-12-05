@@ -20,7 +20,7 @@ from writing_assistant.episode.library import Library
 from writing_assistant.episode.store import Task
 from writing_assistant.suites.situations import Situations
 from writing_assistant.suites.situations.initial_states import initial_state
-from writing_assistant.suites.situations.world import OPENING_SCENE, PRIVATE_NOTES
+from writing_assistant.suites.situations.world import OPENING_SCENE
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.environments.registry import build_environment
@@ -447,7 +447,6 @@ def test_build_world_preserves_builder_access_and_grades_world_gate(play, openin
                 for path in ("kb/world.md", "kb/people.md", "kb/timeline.md")
             ],
             _tool("write", "scene", path=OPENING_SCENE, text=scene),
-            _tool("write", "secret", path=PRIVATE_NOTES, text="Gabby sank the first ferry."),
             _tool("conversation_end", "end", reason="Done."),
         ]
     )
@@ -456,7 +455,6 @@ def test_build_world_preserves_builder_access_and_grades_world_gate(play, openin
     metrics = env.rollout_metrics(result.trajectory)
     expected = float(opening_words == 310)
     assert metrics["episode/world_gate_passed"] == metrics["outcome/world_gate_opening_scene"] == expected
-    assert metrics["outcome/world_gate_private_notes"] == 1.0
     assert env._grade_episode(result.trajectory).objective == expected
 
 

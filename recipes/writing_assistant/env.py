@@ -17,7 +17,7 @@ from writing_assistant.episode.store import Task, assert_train_split
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
 from writing_assistant.suites import SUBJECT, converse
 from writing_assistant.suites.situations import Situations, listed_judges, rebuild_kb_delivered
-from writing_assistant.suites.situations.world import PRIVATE_NOTES, world_gate
+from writing_assistant.suites.situations.world import world_gate
 
 from halo.config_validation import require_int
 from halo.environments.environment_base import AsyncEnvironmentBase
@@ -166,8 +166,6 @@ def _check_pen_scope(
         return not writes
     if mode == "new_file_only":
         return all(path not in starting_files for path in writes)
-    if mode == "branch_only":
-        return all(path.startswith("branches/") for path in writes)
     if mode == "span_local":
         target = pen_scope.get("path", "")
         before = pen_scope.get("before_anchor", "")
@@ -502,8 +500,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         # Keep checkpoint grants as well as grants made by setup (including the builder).
         acl = episode.state.get("file_acl", {})
         for path, readers in row["file_acl"].items():
-            if task.kind != "build_world" or path != PRIVATE_NOTES:
-                acl[path] = list(dict.fromkeys([*acl[path], *readers]))
+            acl[path] = list(dict.fromkeys([*acl[path], *readers]))
         episode.state.update(task=asdict(task), file_acl=acl)
         if self._counterpart is None and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
             raise ValueError(f"{episode.ep_id}: live counterparts need counterpart_url and counterpart_model")
@@ -724,8 +721,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             start_texts = [
                 text
                 for path, text in state.starting_files.items()
-                if path != PRIVATE_NOTES
-                and any(episode.readable(actor, path) for actor, cast in episode.actors.items() if cast == SUBJECT)
+                if any(episode.readable(actor, path) for actor, cast in episode.actors.items() if cast == SUBJECT)
             ]
             start_texts.extend(episode.state["system_prompts"].values())
             start_texts.append(episode.state["task"]["payload"]["request"])

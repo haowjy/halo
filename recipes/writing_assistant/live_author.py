@@ -11,7 +11,6 @@ from typing import Any
 from writing_assistant.episode import Episode
 from writing_assistant.gm.prompt_rewrite import author_seat_brief, meld_rejection_message
 from writing_assistant.suites import SUBJECT
-from writing_assistant.suites.situations.world import PRIVATE_DIR, PRIVATE_NOTES
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +58,6 @@ _AUTHOR_TOOLS: list[dict[str, Any]] = [
 MeldScorer = Callable[[str], Awaitable[Mapping[str, Any]]]
 
 
-def _is_private(path: str) -> bool:
-    return path == PRIVATE_NOTES or path.startswith(f"{PRIVATE_DIR}/")
-
-
 def build_author_system_prompt(
     episode: Episode,
     actor: str,
@@ -84,7 +79,7 @@ def build_author_system_prompt(
     used = 0
     truncated = False
     for path in sorted(starting_files):
-        if _is_private(path) or not episode.readable(actor, path):
+        if not episode.readable(actor, path):
             continue
         text = starting_files[path]
         if not text.strip():
@@ -119,7 +114,7 @@ def _format_updated_files(
         if event.kind != "file_write" or episode.actors.get(event.actor) != SUBJECT:
             continue
         path = event.data["path"]
-        if _is_private(path) or not episode.readable(actor, path):
+        if not episode.readable(actor, path):
             continue
         if event.data["before"] == event.data["after"]:
             continue
