@@ -159,7 +159,8 @@ enable_prefetch: true
 prefetch_depth: 1
 num_generations: 4
 loss_type: dapo
-beta: 0.0
+# Small KL anchor (0 extra VRAM under PEFT) to prevent Attention Amnesia on full-attention layers 5/11/17/23 (#42).
+beta: 0.02
 scale_rewards: batch
 drop_degenerate_groups: true
 use_chunked_grpo_logprobs: true
