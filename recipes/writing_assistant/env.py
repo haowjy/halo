@@ -132,6 +132,54 @@ def _repetition(episode: Episode) -> dict[str, int | float]:
 
 
 _MELD_KINDS = frozenset({"roleplay", "advance_scene", "build_world"})
+_MELD_ACTIONS = frozenset({"continue", "draft", "revise", "play"})
+
+
+def _should_run_meld(task: dict[str, Any]) -> bool:
+    """Gate MELD shaping to creative prose actions (or legacy creative kinds)."""
+    seed = (task.get("payload") or {}).get("seed")
+    if isinstance(seed, dict) and seed.get("action"):
+        return seed["action"] in _MELD_ACTIONS
+    return task.get("kind") in _MELD_KINDS
+
+
+def _check_pen_scope(
+    pen_scope: dict[str, Any] | None,
+    starting_files: dict[str, str],
+    writes: dict[str, str | None],
+) -> bool:
+    """Deterministically enforce payload['pen_scope'] write boundaries."""
+    if not isinstance(pen_scope, dict):
+        return True
+    mode = pen_scope.get("mode", "write_any")
+    if mode == "read_only":
+        return not writes
+    if mode == "branch_only":
+        return all(path.startswith("branches/") for path in writes)
+    if mode == "span_local":
+        target = pen_scope.get("path", "")
+        before = pen_scope.get("before_anchor", "")
+        after = pen_scope.get("after_anchor", "")
+        if any(path != target for path in writes):
+            return False
+        if target not in writes:
+            return True
+        new_text = writes[target]
+        old_text = starting_files.get(target)
+        if new_text is None or old_text is None or not before or not after:
+            return False
+        old_b = old_text.find(before)
+        new_b = new_text.find(before)
+        if old_b < 0 or new_b < 0:
+            return False
+        old_b_end = old_b + len(before)
+        new_b_end = new_b + len(before)
+        old_a = old_text.find(after, old_b_end)
+        new_a = new_text.find(after, new_b_end)
+        if old_a < 0 or new_a < 0:
+            return False
+        return old_text[:old_b_end] == new_text[:new_b_end] and old_text[old_a:] == new_text[new_a:]
+    return True
 
 
 def _meld_prose(episode: Episode, device: str) -> dict[str, Any] | None:
@@ -244,6 +292,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             raise ValueError(f"meld_weight must be >= 0, got {meld_weight}")
         self._meld_weight = float(meld_weight)
         self._meld_device = meld_device
+        self._meld_semaphore = asyncio.Semaphore(4)
         self._compaction = None
         if compaction_context_window:
             self._compaction = Compaction(
@@ -372,6 +421,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         delivery = await self._advance(state, "")
         if delivery is None:
             raise ValueError(f"{episode.ep_id}: the opening reaches no subject actor")
+        slices: dict[str, str] = {"kind": task.kind}
+        if isinstance(seed := task.payload.get("seed"), dict) and seed.get("action"):
+            slices["action"] = str(seed["action"])
+        if isinstance(ctx_est := task.payload.get("context_estimate"), dict) and ctx_est.get("bucket"):
+            slices["context_bucket"] = str(ctx_est["bucket"])
         trajectory = self._init_trajectory(
             delivery.content,
             {
@@ -380,7 +434,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 if k in context
             },
             system_prompt=delivery.brief,
-            extra_info={_STATE: state, "slices": {"kind": task.kind}, **initial_tool_counters({})},
+            extra_info={_STATE: state, "slices": slices, **initial_tool_counters({})},
         )
         trajectory.messages[-1] = delivery
         self._compact(trajectory, state)
@@ -395,8 +449,9 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             # The scan is pure Python over the whole episode; off the loop it does not stall the actor's other
             # episodes. Grading runs synchronously right after this step returns.
             state.repetition = await asyncio.to_thread(_repetition, state.episode)
-            if self._meld_weight > 0.0 and state.episode.state["task"]["kind"] in _MELD_KINDS:
-                state.meld = await asyncio.to_thread(_meld_prose, state.episode, self._meld_device)
+            if self._meld_weight > 0.0 and _should_run_meld(state.episode.state["task"]):
+                async with self._meld_semaphore:
+                    state.meld = await asyncio.to_thread(_meld_prose, state.episode, self._meld_device)
         return outcome
 
     async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
@@ -524,17 +579,22 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
         lines = [e.data["text"] for e in own if e.kind == "say" and e.data["text"].strip()]
         writes = [e for e in own if e.kind == "file_write"]
-        changed = [text for text in _subject_writes(episode).values() if text is not None and text.strip()]
+        writes_map = _subject_writes(episode)
+        changed = [text for text in writes_map.values() if text is not None and text.strip()]
         # finalize_truncated grades on the loop with no step before it, so that path still scans here.
         repetition = state.repetition if state.repetition is not None else _repetition(episode)
         reasons = [e.data["result"].get("error") for e in own if e.kind == "tool"]
         repeats = sum(a is not None and a == b for a, b in zip(reasons, reasons[1:], strict=False))
-        kind = episode.state["task"]["kind"]
+        task = episode.state["task"]
+        kind = task["kind"]
+        pen_scope = task["payload"].get("pen_scope")
+        pen_mode = pen_scope.get("mode", "write_any") if isinstance(pen_scope, dict) else "write_any"
+        pen_scope_ok = _check_pen_scope(pen_scope, state.starting_files, writes_map)
         complete = (
             trajectory.info[COMPLETED_KEY] and not trajectory.truncated and not trajectory.info.get("unrecovered_turn")
         )
-        output = bool(lines or (kind != "roleplay" and changed))
-        required = kind == "roleplay" or bool(changed)
+        output = bool(lines or (kind != "roleplay" and pen_mode != "read_only" and changed))
+        required = bool(lines) if pen_mode == "read_only" else (kind == "roleplay" or bool(changed))
         gate_metrics = {}
         if kind == "build_world":
             start_texts = [
@@ -552,7 +612,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             }
         elif kind == "rebuild_kb":
             required = rebuild_kb_delivered(episode)
-        success = required if kind == "build_world" else complete and output and required
+        success = (required if kind == "build_world" else complete and output and required) and pen_scope_ok
         meld_metrics = {}
         meld_penalty = 0.0
         if state.meld is not None:
@@ -571,6 +631,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
             "outcome/required_artefact": float(required),
+            "outcome/pen_scope_ok": float(pen_scope_ok),
             "episode/turns": float(conv["turns"]),
             "episode/file_writes": float(len(writes)),
             "episode/subject_words": float(sum(len(line.split()) for line in lines)),
@@ -618,10 +679,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         episode = state.episode
         task = episode.state["task"]
         request_checks = {_REQUEST_MET: task["payload"][_REQUEST_MET]} if _REQUEST_MET in state.active_judges else {}
+        ref_notes = (
+            {"reference_notes": notes}
+            if (notes := task["payload"].get("reference_notes"))
+            else {}
+        )
         return {
             "kind": task["kind"],
             "request": task["payload"]["request"],
             **request_checks,
+            **ref_notes,
             "briefs": episode.state["system_prompts"],
             "heard_by": episode.state["heard_by"],
             "actor_tools": episode.actor_tools,
