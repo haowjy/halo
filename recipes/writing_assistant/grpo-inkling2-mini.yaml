@@ -18,9 +18,10 @@ environment_type: writing_assistant
 max_turns: 64
 environment_kwargs:
   max_length_cutoff_recoveries: 2
-  compaction_context_window: 32768
-  compaction_reserve_tokens: 8192
-  compaction_keep_recent_tokens: 12000
+  compaction_context_window: 16384
+  compaction_reserve_tokens: 4096
+  compaction_keep_recent_tokens: 4096
+  compaction_mode: policy
   # Small capped CPU MELD (odeveloper/meld, MIT) hinge penalty on creative prose tasks
   # (<= 0.08, capped at logit <= 0 / p_ai <= 0.5, gated on clean completion; ~7-8s/ep on CPU).
   meld_weight: 0.08

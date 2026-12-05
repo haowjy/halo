@@ -105,6 +105,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
         "delete",
         "message",
         "conversation_end",
+        "history_lookup",
     }
 
     def step(action="", **kwargs):
@@ -172,7 +173,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert done.done and not done.truncated
     assert env._grade_episode(done.trajectory).objective == 1.0
     facts = env._episode_facts(done.trajectory)
-    assert {"clean_completion", "subject_output", "required_artefact", "voice_slip_off", "leak_off"} <= facts
+    assert {"clean_completion", "subject_output", "required_artifact", "voice_slip_off", "leak_off"} <= facts
     answer = env._final_answer(done.trajectory)
     assert "[subject] writer: The draft is saved." in answer
     assert "[subject] author" not in answer and "author: Draft the arrival." in answer
@@ -202,7 +203,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
         env._scoring_reference(done.trajectory)
 
 
-def test_only_complete_writing_episodes_with_an_artefact_solve(world, tmp_path, isolated_registry):
+def test_only_complete_writing_episodes_with_an_artifact_solve(world, tmp_path, isolated_registry):
     export = tmp_path / "rows.jsonl"
     export_world(world, "quay", export)
     row = json.loads(export.read_text())
@@ -221,7 +222,7 @@ def test_only_complete_writing_episodes_with_an_artefact_solve(world, tmp_path, 
     (no_draft,) = env.step(ids, ["The conversation is finished."])
     assert no_draft.done and not no_draft.truncated and no_draft.trajectory.total_reward == 0.0
     assert {"clean_completion", "subject_output"} <= env._episode_facts(no_draft.trajectory)
-    assert "required_artefact" not in env._episode_facts(no_draft.trajectory)
+    assert "required_artifact" not in env._episode_facts(no_draft.trajectory)
     env.cleanup(ids)
 
 
@@ -284,6 +285,7 @@ def test_move_and_delete_in_compaction_and_scoring(play, keep_draft):
         compaction_context_window=400,
         compaction_reserve_tokens=100,
         compaction_keep_recent_tokens=0,
+        compaction_mode="deterministic",
     )
     changed = step(
         reasoning="A" * 1400,
@@ -469,7 +471,7 @@ def test_rebuild_kb_rejects_manuscript_changes(play, changes_manuscript):
     step(tool_calls=[*calls, _tool("conversation_end", "end", reason="Done.")])
     result = step("The notes are saved.")
     assert env._grade_episode(result.trajectory).objective == float(not changes_manuscript)
-    assert ("required_artefact" in env._episode_facts(result.trajectory)) is not changes_manuscript
+    assert ("required_artifact" in env._episode_facts(result.trajectory)) is not changes_manuscript
 
 
 @pytest.mark.parametrize("licence", ["public-domain", "copyrighted", None])
@@ -510,7 +512,12 @@ def test_export_checks_corpus_licence(tmp_path, licence):
 
 
 def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
-    env, step = play(compaction_context_window=400, compaction_reserve_tokens=100, compaction_keep_recent_tokens=140)
+    env, step = play(
+        compaction_context_window=400,
+        compaction_reserve_tokens=100,
+        compaction_keep_recent_tokens=140,
+        compaction_mode="deterministic",
+    )
     first = step(tool_calls=[_tool("write", "draft", path="scene.md", text="A" * 700)])
     first_prefix = len(first.trajectory.messages)
     assert not any("[Compacted earlier turns]" in msg["content"] for msg in first.observation)
@@ -536,6 +543,7 @@ def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
         compaction_context_window=400,
         compaction_reserve_tokens=100,
         compaction_keep_recent_tokens=140,
+        compaction_mode="deterministic",
         payload={
             "actors": {
                 "author": {"cast": "scripted"},
