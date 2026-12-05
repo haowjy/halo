@@ -106,6 +106,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 
     # The batches are built text-only: the build assembles a fixed set of text tensors.
     _SCORED_BATCHES_CARRY_IMAGES = False
+    SUPPORTS_CP = True
 
     PP_REFUSAL = (
         "inherits online GRPO's cross-stage engine weight-sync and rollout-phase forward blockers, and "

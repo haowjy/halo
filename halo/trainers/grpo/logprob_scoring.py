@@ -16,6 +16,7 @@ from torch import nn
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
+from halo.distributed.context_parallel.inkling2_cp import cp_all_reduce_sum
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
@@ -209,8 +210,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _trains_rows_densely(self) -> bool:
         """Whether the train-mode scoring forwards, the loss pass and its no-grad recompute, take the dense per-row
         path."""
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        if find_ulysses_model(unwrapped) is not None:
+            return False
         return self._use_chunked_grpo_logprobs and rows_forward_densely(
-            self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
+            unwrapped, self.args.per_device_train_batch_size
         )
 
     def _scoring_batch_size(self) -> int:
@@ -348,6 +352,11 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         ``None``."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
+        wrapper = find_ulysses_model(unwrapped_model)
+        if wrapper is not None and wrapper.cp_config.cp_size > 1:
+            return self._cp_chunked_completion_logps(
+                wrapper, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, head
+            )
         if self._packs_microbatches and self.model.training:
             logps, entropies = self._packed_logps(
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
@@ -474,6 +483,53 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         window."""
         hidden, widths = self._dense_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
         return _completion_window(hidden.split(widths), logits_to_keep)
+
+    def _cp_chunked_completion_logps(
+        self, wrapper, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, head
+    ):
+        """Score completion positions under CP via ``wrapper.forward_hidden_states`` and all-reduce the compact
+        ``[B, logits_to_keep]`` log-probs across CP ranks."""
+        cp_cfg = wrapper.cp_config
+        cp_rank, cp_size, cp_group = cp_cfg.cp_rank, cp_cfg.cp_size, cp_cfg.process_group
+        pad_id = getattr(self, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = 0
+        scale_grad = float(cp_size) if torch.is_grad_enabled() else 1.0
+        all_logps, all_entropies = [], []
+        for start in range(0, input_ids.size(0), batch_size):
+            ids = input_ids[start : start + batch_size]
+            mask = attention_mask[start : start + batch_size]
+            b, seq_len = ids.shape
+            prompt_len = seq_len - logits_to_keep
+            pad_right = (cp_size - (seq_len % cp_size)) % cp_size
+            if pad_right:
+                padded_ids = torch.nn.functional.pad(ids, (0, pad_right), value=pad_id)
+                padded_mask = torch.nn.functional.pad(mask, (0, pad_right), value=0)
+            else:
+                padded_ids, padded_mask = ids, mask
+            hidden = wrapper.forward_hidden_states(input_ids=padded_ids, attention_mask=padded_mask)
+            local_len = hidden.size(1)
+            chunk_start = cp_rank * local_len
+            chunk_end = chunk_start + local_len
+            lo = max(chunk_start, prompt_len - 1)
+            hi = min(chunk_end, seq_len - 1)
+            if hi > lo:
+                h_slice = hidden[:, lo - chunk_start : hi - chunk_start, :]
+                targets = ids[:, lo + 1 : hi + 1]
+                lp, ent = head.logprobs(head.head_inputs(h_slice), targets, self.temperature, compute_entropy)
+                left_pad = lo - (prompt_len - 1)
+                right_pad = logits_to_keep - (hi - (prompt_len - 1))
+                local_lp = torch.nn.functional.pad(lp.float(), (left_pad, right_pad))
+                local_ent = torch.nn.functional.pad(ent.float(), (left_pad, right_pad)) if compute_entropy else None
+            else:
+                # Keep autograd connected to `hidden` so backward collectives still run on ranks with 0 completion tokens.
+                zero = hidden.sum() * 0.0
+                local_lp = zero.expand(b, logits_to_keep).float()
+                local_ent = zero.expand(b, logits_to_keep).float() if compute_entropy else None
+            all_logps.append(cp_all_reduce_sum(local_lp, cp_group, scale_grad=scale_grad))
+            if compute_entropy:
+                all_entropies.append(cp_all_reduce_sum(local_ent, cp_group, scale_grad=scale_grad))
+        return torch.cat(all_logps, dim=0), (torch.cat(all_entropies, dim=0) if compute_entropy else None), None
 
     def _cp_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, labels):
         if labels.shape != input_ids.shape:

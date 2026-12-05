@@ -8,7 +8,12 @@ from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.rosters import distributed_trainer_classes
 
 # Verified under CP (agent-docs/reference/trainer-architecture.md#trainer-compatibility).
-CP_TRAINERS = {"DistributedSFTTrainer", "SMPOTrainer", "OfflineGRPOTrainer"}
+CP_TRAINERS = {
+    "DistributedSFTTrainer",
+    "SMPOTrainer",
+    "OfflineGRPOTrainer",
+    "DistributedAsyncEnvironmentalGRPOTrainer",
+}
 
 # A new trainer joins by existing, at the default off.
 TRAINERS = distributed_trainer_classes()
