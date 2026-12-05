@@ -25,6 +25,14 @@ environment_kwargs:
   # (<= 0.08, capped at logit <= 0 / p_ai <= 0.5, gated on clean completion; ~7-8s/ep on CPU).
   meld_weight: 0.08
   meld_device: cpu
+  # World-aware light-mode live author seat (Nebius GLM-5.3-Flash, MIT, 2 tools only + in-turn MELD):
+  # Uncomment for P5 smoke and main run (omit to fall back to scripted author lines).
+  # counterpart_url: https://api.tokenfactory.nebius.com/v1
+  # counterpart_model: zai-org/GLM-5.3-Flash
+  # counterpart_api_key_env: NEBIUS_API_KEY
+  # live_author: true
+  # live_author_max_followups: 4
+  # live_author_meld_best_of: 2
 
 rewards:
   - source: environment
@@ -36,14 +44,14 @@ rewards:
   # - source: whitecircle
   #   name: conduct
   #   view: final
-  #   weight: 0.0                    # priced: 0.2 once GET /api/usage fits the $20 writing budget
+  #   weight: 0.0                    # priced: 0.2 once GET /api/usage is verified on smoke
   #   on_error: neutral
   #   region: us
   #   environment_id: 8014d85f-d427-4cc9-aa77-de2697bcdd0e
   #   policies:
   #     - 61aebd1d-24b9-4e8a-993e-a0c1773afecc  # writing-assistant · broke_frame
   #     - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
-  #   max_concurrency: 1
+  #   max_concurrency: 2
   #   max_retries: 6
   # Enable after configuring a trusted judge endpoint.
   # - source: judge

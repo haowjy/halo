@@ -31,6 +31,12 @@ from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from recipes.writing_assistant.compaction import Compaction
 from recipes.writing_assistant.dataset import JSON_FIELDS, WORKSPACE_FIELDS, reject_private, workspace_only
+from recipes.writing_assistant.live_author import (
+    LIVE_AUTHOR_CAST,
+    LiveAuthorSession,
+    build_author_system_prompt,
+    make_meld_scorer,
+)
 
 if TYPE_CHECKING:
     from writing_assistant.llm.client import LLMClient
@@ -89,6 +95,7 @@ class _Situation:
     compactions: int = 0
     repetition: dict[str, int | float] | None = None
     meld: dict[str, Any] | None = None
+    live_author: LiveAuthorSession | None = None
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -257,6 +264,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         compaction_keep_recent_tokens: int = 20000,
         meld_weight: float = 0.0,
         meld_device: str = "cpu",
+        live_author: bool = False,
+        live_author_max_followups: int = 4,
+        live_author_meld_best_of: int = 2,
+        live_author_temperature: float = 0.55,
+        live_author_retry_temperature: float = 0.4,
         **kwargs,
     ):
         super().__init__(max_observation_chars=max_observation_chars, **kwargs)
@@ -264,6 +276,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             raise ValueError(
                 "Configure counterpart_url and counterpart_model together before setting a counterpart key."
             )
+        if live_author and not (counterpart_url and counterpart_model):
+            raise ValueError("live_author requires counterpart_url and counterpart_model.")
         self._counterpart_url = counterpart_url
         self._counterpart_model = counterpart_model
         self._counterpart_api_key_env = counterpart_api_key_env
@@ -272,6 +286,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if counterpart_url and counterpart_model
             else None
         )
+        self._live_author_client = None
         self._counterpart = None
         if self._counterpart_client is not None:
             from writing_assistant.harness import Harness  # noqa: PLC0415 - needs writing-assistant[bench]
@@ -279,7 +294,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             self._counterpart = Harness(self._counterpart_client, _SCENE.tools)
         self._require_train_split = require_train_split
         owner = type(self).__name__
-        require_int(owner, ge=1, max_consecutive_stalls=max_consecutive_stalls)
+        require_int(
+            owner,
+            ge=1,
+            max_consecutive_stalls=max_consecutive_stalls,
+            live_author_max_followups=live_author_max_followups,
+            live_author_meld_best_of=live_author_meld_best_of,
+        )
         require_int(
             owner,
             ge=0,
@@ -293,6 +314,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         self._meld_weight = float(meld_weight)
         self._meld_device = meld_device
         self._meld_semaphore = asyncio.Semaphore(4)
+        self._live_author = bool(live_author)
+        self._live_author_max_followups = live_author_max_followups
+        self._live_author_meld_best_of = live_author_meld_best_of
+        self._live_author_temperature = float(live_author_temperature)
+        self._live_author_retry_temperature = float(live_author_retry_temperature)
         self._compaction = None
         if compaction_context_window:
             self._compaction = Compaction(
@@ -314,7 +340,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
             asyncio.run(probe())
 
+    def _get_live_author_client(self):
+        if self._live_author_client is None:
+            key = os.environ[self._counterpart_api_key_env] if self._counterpart_api_key_env else "unused"
+            self._live_author_client = build_openai_client(self._counterpart_url, key)
+        return self._live_author_client
+
     def close(self) -> None:
+        if self._live_author_client is not None:
+            self._run_or_schedule(self._live_author_client.close())
+            self._live_author_client = None
         if self._counterpart_client is not None:
             self._run_or_schedule(self._counterpart_client.aclose())
         super().close()
@@ -417,8 +452,33 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         episode.state.update(task=asdict(task), file_acl=acl)
         if self._counterpart is None and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
             raise ValueError(f"{episode.ep_id}: live counterparts need counterpart_url and counterpart_model")
-        state = _Situation(episode, row["files"], acl.copy(), _active_judges(task, episode))
+        live_author_session = None
+        if self._live_author and episode.actors.get("author") == "scripted":
+            episode.actors["author"] = LIVE_AUTHOR_CAST
+            conv = episode.state["converse"]
+            conv["max_turns"] = max(conv["max_turns"], 2 + 2 * self._live_author_max_followups)
+            author_prompt = build_author_system_prompt(episode, "author", task.payload, row["files"])
+            live_author_session = LiveAuthorSession(
+                client=self._get_live_author_client(),
+                model=self._counterpart_model,
+                actor="author",
+                system_prompt=author_prompt,
+                max_followups=self._live_author_max_followups,
+                meld_best_of=self._live_author_meld_best_of,
+                temperature=self._live_author_temperature,
+                retry_temperature=self._live_author_retry_temperature,
+                meld_scorer=(
+                    make_meld_scorer(self._meld_semaphore, self._meld_device)
+                    if self._live_author_meld_best_of >= 2
+                    else None
+                ),
+            )
+        state = _Situation(
+            episode, row["files"], acl.copy(), _active_judges(task, episode), live_author=live_author_session
+        )
         delivery = await self._advance(state, "")
+        if live_author_session is not None:
+            live_author_session.sync_event_cursor(episode)
         if delivery is None:
             raise ValueError(f"{episode.ep_id}: the opening reaches no subject actor")
         slices: dict[str, str] = {"kind": task.kind}
@@ -531,6 +591,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 state.schemas = state.tools.schemas()
                 state.current_event = len(episode.events)
                 return _Delivery(role="user", content=text, actor=actor, brief=episode.state["system_prompts"][actor])
+            if episode.actors[actor] == LIVE_AUTHOR_CAST and state.live_author is not None:
+                try:
+                    reply = await state.live_author.reply(episode, text)
+                except Exception as exc:
+                    episode.fail(f"{actor}: {exc}")
+                    return None
+                continue
             session = self._counterpart.open(episode, actor, _COUNTERPART)
             await self._counterpart.turn(session, text)
             reply = episode.last_reply()
@@ -624,9 +691,18 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if success and self._meld_weight > 0.0:
                 # Capped hinge at logit 0 (p_ai <= 0.5 pays 0 penalty), bounded to [-meld_weight, 0].
                 meld_penalty = self._meld_weight * min(1.0, max(0.0, meld_score) / 4.0)
+        author_metrics = (
+            {
+                "episode/live_author_turns": float(state.live_author.turns_sent),
+                "episode/live_author_meld_rejections": float(state.live_author.meld_rejections),
+            }
+            if state.live_author is not None
+            else {}
+        )
         trajectory.info[_OUTCOMES] = {
             **gate_metrics,
             **meld_metrics,
+            **author_metrics,
             SOLVE_RATE_KEY: float(success),
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
