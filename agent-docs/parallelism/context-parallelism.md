@@ -74,9 +74,13 @@ targets. Offline GRPO's objective sum (per row under `loss_type: grpo`) and SMPO
 `cp_sum_rows` in `halo/distributed/context_parallel/sequence_chunks.py`, an autograd-aware SUM whose
 backward supplies the CP factor canceled by world-wide mean gradient synchronization. They must
 not also use the SFT loss's explicit `cp_size` multiplier. Offline GRPO uses this path for
-training, evaluation and reference scoring; online and environmental GRPO do not declare CP. Its
-reference and resume contract is in
+training, evaluation and reference scoring. Its reference and resume contract is in
 [Offline GRPO](../training-methods/grpo/offline.md#reference-model).
+
+Environmental GRPO supports text-only, unpacked, chunked scoring without candidate scoring or routing
+replay. Each row loses its batch padding, starts at logical position zero and gets only the right
+padding its CP shards need. Each rank scores the targets its chunk predicts; a CP sum restores the
+original completion window. Inert rows stay in the collective schedule. Online GRPO refuses CP.
 
 ### Fused head loss
 
@@ -110,14 +114,15 @@ through `model_init_kwargs`, or turn the aux loss off for that family with `moe_
 that Ulysses' all-to-alls per attention layer stay on NVLink. `cp_size=3` on an 8-GPU domain is
 rejected at config time, before the model loads (`_reject_cp_locality`).
 
-CP requires a real Flash Attention. `reject_unsupported_ulysses_model` raises
+Most CP wrappers require Flash Attention. `reject_unsupported_ulysses_model` raises
 `CPConfigError` for any `_attn_implementation` outside `SUPPORTED_ATTN_IMPLEMENTATIONS` (FA2,
 FA3, FA4): `eager`, `sdpa` and a hub kernel label are rejected, and `flex_attention` is
 auto-switched to the architecture's flash kernel (FA4 on Blackwell, FA3 on Hopper, else FA2;
 [Flash Attention → Context Parallelism](../optimization/flash-attention.md#model-specific-handling)) by
 `load_distributed_model` when CP is active. A wrapper declaring
 `REQUIRES_FLASH_ATTN_LABEL = False` waives the check (Bailing; see
-[bailing.md](../models/bailing.md#cp-wrapper)).
+[Bailing](../models/bailing.md#cp-wrapper)). Inkling 2 has its own
+[backend contract](../models/inkling2.md#context-parallelism).
 
 That check reads the declared implementation. The kernel CP calls matches the architecture, with FA4 refused where
 `supports_fa4_backward` refuses it (GLM-4 MoE Lite's latent attention in every run, as a precaution,
@@ -143,7 +148,7 @@ by hand. A ragged batch that reaches SFT's `compute_loss` anyway is right-padded
 the tokenizer's `pad_token_id`: a `processing_class` without one raises rather than padding with
 vocabulary token 0.
 
-Only right padding runs. The Ulysses path ignores `attention_mask`: it calls dense flash attention
+Only right padding reaches the CP model. The standard Ulysses path ignores `attention_mask`: it calls dense flash attention
 with `causal=` and has no varlen path, so it tolerates only padding a causal mask already ignores.
 A left-padded batch is rejected: every real token would attend the leading pads and the loss would
 silently differ from the same batch without CP.
@@ -180,6 +185,7 @@ subclasses. Both read `HF_MODULE_NAMES` from registered wrappers; duplicate HF n
 | `BailingMoeV2Attention` / `…FlashAttention2` / `…SdpaAttention` (Ling 2.0) | `BailingMoeV2UlyssesAttention` | fused `query_key_value`, `dense` output projection, Q/K norm before partial RoPE | [bailing.md](../models/bailing.md#cp-wrapper) |
 | `Cohere2MoeAttention` | `Cohere2MoeUlyssesAttention` | interleaved fp32 rotary on sliding layers only; full-attention layers are NoPE | [cohere2-moe.md](../models/cohere2-moe.md) |
 | `MuseGlimmerTextAttention` | `MuseGlimmerUlyssesAttention` | weightless Q/K RMSNorm, Q scaled by `qk_scale_factor`, sigmoid output gate; RoPE only where the decoder hands position embeddings (`ROTATES_ONLY_GIVEN_POSITIONS`); `cp_size` ≤ 2 | [muse-glimmer.md](../models/muse-glimmer.md#parallelism) |
+| Inkling 2 and Mini full and sliding attention | `Inkling2AllGatherAttentionCP` | local queries, gathered K/V and convolution halos | [inkling2.md](../models/inkling2.md#context-parallelism) |
 
 Every other attention class raises `CPConfigError`, and a model carrying state along the sequence
 axis (linear attention, sequence-axis convolutions, window pooling) is refused by class name unless
@@ -300,7 +306,7 @@ alone shards experts and not activations, so it runs out of memory at the long s
 |---|---|---|
 | `packing`, `padding_free` | rejected — the Ulysses path runs a dense causal kernel with no per-document boundaries | `halo/data/collators/factory.py`; `reject_cp_packed_collator` re-checks a hand-built collator |
 | left-padded batches | rejected on **every** batch, on the host at collation (not cached — a prompt-left-padding collator pads only its ragged batches) | `LeftPaddingGuard` in `context_parallel/sequence_chunks.py`, applied by `DataParallelLoaderMixin._loader_collate_fn` |
-| `attn_implementation` | must resolve to FA2/FA3/FA4; `flex_attention` is auto-switched with a warning, `eager`/`sdpa` rejected — except for a wrapper declaring `REQUIRES_FLASH_ATTN_LABEL = False` (Bailing), which runs on any label | `SUPPORTED_ATTN_IMPLEMENTATIONS`, `reject_unsupported_ulysses_model` |
+| `attn_implementation` | must resolve to FA2/FA3/FA4 unless the wrapper waives the Flash Attention label; see [Requirements](#requirements) | `reject_unsupported_ulysses_model` |
 | `init_from_scratch` | accepted ([Pre-training](../training-methods/pretraining.md#random-initialization) says what each rank draws). GptOss is rejected: its drawn sinks train, so `reset_sinks` cannot neutralize them, and the Ulysses kernels drop the sink column | `model_loading/parallel/keyed_init.py`, `reject_unsupported_load` |
 | `reset_sinks: false` on GPT-OSS | rejected at model load — the CP attention kernels drop the sink column, so live sinks would misnormalize the softmax in every layer | `reject_unsupported_model`, re-checked in `GptOssUlyssesAttention` |
 | `label_smoothing_factor > 0`, `loss_type: dft` | rejected — the Trainer pops `labels` and pairs full labels with this rank's chunk logits | `reject_cp_trainer_args` |

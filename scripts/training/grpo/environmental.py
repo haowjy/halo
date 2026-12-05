@@ -4,9 +4,8 @@
 The single environmental-GRPO training entry point. Resolves the environment from the registry via
 ``environment_type`` in the YAML config; ``get_registered_environments()`` is the roster (register
 your own with ``register_environment``). Runs on ``DistributedAsyncEnvironmentalGRPOTrainer`` with
-Expert / Tensor / Expert-Tensor Parallelism; launch with ``torchrun``. Context Parallelism is not
-supported (``logits_to_keep`` and global log-probability sums are incompatible with sequence
-splitting), and neither is Pipeline Parallelism.
+Expert / Tensor / Expert-Tensor Parallelism; launch with ``torchrun``. Context Parallelism requires
+unpacked, chunked text scoring. Pipeline Parallelism is not supported.
 
 The rollout server runs in its own container, never in the training process:
 ``docker compose -f docker-compose.vllm.yml up vllm-server``, or ``docker-compose.sglang.yml`` for

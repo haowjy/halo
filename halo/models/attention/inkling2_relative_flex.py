@@ -6,6 +6,7 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import torch
@@ -44,9 +45,9 @@ _MIN_ROW_LENGTH = _TILE + 1
 # Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
 # inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
 # warm-up. Dynamic, so each micro-batch's length reuses the graph.
-_compiled_flex = torch.compile(flex_attention, dynamic=True)
+_compiled_flex = torch.compile(flex_attention, dynamic=True, fullgraph=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
-_compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
+_compiled_block_mask = torch.compile(create_block_mask, dynamic=True, fullgraph=True)
 
 
 class _WarmupCall(NamedTuple):
@@ -258,9 +259,7 @@ def inkling2_relative_flex_attention(
     )
     full_attn_mask = cp_context.full_attention_mask if cp_context is not None else attention_mask
     if full_attn_mask is not None and full_attn_mask.dim() != 2:
-        raise ValueError(
-            f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(full_attn_mask.shape)}."
-        )
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(full_attn_mask.shape)}.")
     if cp_context is not None and not query.is_cuda:
         return (
             _eager_cp_attention(
@@ -350,7 +349,12 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 
 
 def warm_inkling2_relative_flex_kernels(
-    model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
+    model: torch.nn.Module,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    cp_size: int = 1,
+    cp_rank: int = 0,
 ) -> None:
     """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
     so no rank compiles one mid-run. Rank-local; the caller fences it."""
@@ -361,8 +365,14 @@ def warm_inkling2_relative_flex_kernels(
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
-        seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
-        position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
+        q_len = 2 * span + 3  # past the relative extent and off the tile edge
+        kv_len = q_len * cp_size
+        position_ids = torch.cat([torch.arange(span), torch.arange(kv_len - span)]).to(device).unsqueeze(0)
+        cp_context = (
+            SimpleNamespace(q_offset=cp_rank * q_len, full_position_ids=position_ids, full_attention_mask=None)
+            if cp_size > 1
+            else None
+        )
         for records_grad in (True, False):
 
             def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
@@ -370,15 +380,16 @@ def warm_inkling2_relative_flex_kernels(
 
             out, _ = inkling2_relative_flex_attention(
                 None,
-                zeros(1, call.heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
-                zeros(1, call.kv_heads, seq, call.head_dim),
+                zeros(1, call.heads, q_len, call.head_dim),
+                zeros(1, call.kv_heads, kv_len, call.head_dim),
+                zeros(1, call.kv_heads, kv_len, call.head_dim),
                 None,
                 call.scaling,
                 # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
-                sinks=zeros(1, call.heads, seq, 1),
+                position_bias=zeros(1, q_len, call.heads, call.extent).transpose(1, 2),
+                sinks=zeros(1, call.heads, q_len, 1),
                 position_ids=position_ids,
+                cp_context=cp_context,
             )
             if records_grad:
                 out.sum().backward()

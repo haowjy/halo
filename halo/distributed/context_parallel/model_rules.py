@@ -8,6 +8,8 @@ import torch.nn as nn
 
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP
+from halo.distributed.context_parallel.inkling2_cp import Inkling2AllGatherAttentionCP
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.layout import LINEAR_ATTENTION_LAYER_TYPE, has_linear_attention_layers
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS, effective_attn_implementation
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -122,6 +124,13 @@ def reject_unsupported_ulysses_model(model: nn.Module, cp_size: int) -> None:
     # A composite (VLM) wrapper records the backend on the text sub-config and only sometimes mirrors
     # it up, so reading the top level alone would misreport a model that is running flash attention.
     attn_impl = effective_attn_implementation(config)
+    if wrapper_cls is Inkling2AllGatherAttentionCP and attn_impl != INKLING2_RELATIVE_FLEX:
+        device_type = next(attention_module.parameters()).device.type
+        if attn_impl != "eager" or device_type not in ("cpu", "meta"):
+            raise CPConfigError(
+                f"Inkling 2 CP requires attn_implementation='{INKLING2_RELATIVE_FLEX}' on CUDA "
+                f"or 'eager' on CPU; got {attn_impl!r} on {device_type}."
+            )
     if wrapper_cls.REQUIRES_FLASH_ATTN_LABEL and attn_impl not in SUPPORTED_ATTN_IMPLEMENTATIONS:
         raise CPConfigError(
             f"Ulysses CP requires Flash Attention. "

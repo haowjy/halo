@@ -173,7 +173,7 @@ _CP_ROSTER_ROWS = (
     Row("--family muse_glimmer", markers=("gpu", "core", "2gpu", "cp", "vlm", "muse")),
     *(
         Row(f"--family {family}", markers=("gpu", "core", "2gpu", "cp", "moe", _TINY_MOE_FAMILY_MARKERS[family]))
-        for family in _CP_MOE_FAMILIES
+        for family in (*_CP_MOE_FAMILIES, "inkling2_text", "inkling2_loop_text")
     ),
 )
 # Qwen3.5-MoE is left out: the CP suites run it with its gated DeltaNet layers swapped for attention.

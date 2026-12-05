@@ -20,7 +20,7 @@ from halo.distributed.context_parallel.families import (
     ULYSSES_AUX_LAYERS_MAP,
     ULYSSES_GATED_DELTA_MAP,
 )
-from halo.distributed.context_parallel.inkling2_cp import attach_inkling2_cp_context
+from halo.distributed.context_parallel.inkling2_cp import Inkling2ShortConvCP, attach_inkling2_cp_context
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, split_sequence_for_cp
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
@@ -67,6 +67,10 @@ class UlyssesModel(nn.Module):
         self.cp_config = cp_config
         reject_unsupported_ulysses_model(model, cp_config.cp_size)
         num_patched = apply_ulysses_attention(model, cp_config.process_group, cp_config.cp_size)
+        self.minimum_chunk_length = max(
+            (max(3, conv.conv_kernel_size - 1) for conv in model.modules() if isinstance(conv, Inkling2ShortConvCP)),
+            default=1,
+        )
         logger.info(
             f"UlyssesModel: cp_size={cp_config.cp_size}, cp_rank={cp_config.cp_rank}, patched_layers={num_patched}"
         )

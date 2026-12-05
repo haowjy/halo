@@ -1,12 +1,13 @@
-# Option D: 128k+ env-GRPO on 4x H200 (EP4 + CP4 + frozen_quantized_experts + attention LoRA).
-# Rollout server colocated on GPU 3 (enable_prefetch: false so rollout KV cache and backward activations
-# never overlap):
+# 128k env-GRPO on 4x H200 (EP4 + CP4 + frozen quantized experts + attention LoRA).
+# From the Halo checkout: export PYTHONPATH="$PWD:$WA_CHECKOUT/src${PYTHONPATH:+:$PYTHONPATH}"
+# Start with one prefill row: B × S × 24 heads × 1024 relative positions × 2 bytes is 6 GiB at
+# batch 1 and 128k, before weights, KV and workspaces. Measure peak memory with the trainer on GPU 3.
 #   CUDA_VISIBLE_DEVICES=3 python -m scripts.inference.transformers_rollout_server \
 #     --model thinkingmachines/Inkling-2-Mini --host 127.0.0.1 \
-#     --pad-token '<|endoftext|>' --max-batch-size 16 --batch-wait-ms 75
+#     --pad-token '<|endoftext|>' --max-model-len 131072 --max-batch-size 1
 # Trainer across all 4 GPUs:
 #   DIST_NCCL_TIMEOUT_MINUTES=105 torchrun --nproc_per_node=4 recipes/writing_assistant/train.py \
-#     --config recipes/writing_assistant/grpo-inkling2-mini-cp128k.yaml
+#     recipes/writing_assistant/grpo-inkling2-mini-cp128k.yaml
 
 model_name_or_path: thinkingmachines/Inkling-2-Mini
 pad_token: "<|endoftext|>"
@@ -72,7 +73,7 @@ episode_timeout: 5400
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
-# Keep prefetch off when rollout server is colocated on GPU 3 so KV cache and CP4 backward never peak together.
+# Disable prefetch to run rollout and backward in separate phases. Both processes keep their weights resident.
 enable_prefetch: false
 num_generations: 4
 loss_type: dapo
@@ -92,7 +93,7 @@ gradient_checkpointing_kwargs:
 
 eval_strategy: "no"
 output_dir: /tmp/writing-assistant-inkling2-mini-grpo-cp128k
-# Save from step 1 so the opening real-task run (90m / <=$30 gate) always preserves progress in the HF bucket.
+# Save from step 1. Mount durable storage at output_dir or copy these local saves off-host.
 save_strategy: steps
 save_steps: 1
 save_total_limit: 2

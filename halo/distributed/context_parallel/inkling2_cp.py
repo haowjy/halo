@@ -13,9 +13,14 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
+
+try:
+    from causal_conv1d import causal_conv1d_fn
+except ImportError:
+    causal_conv1d_fn = None
 
 INKLING2_CP_CTX_ATTR = "_halo_inkling2_cp_context"
 
@@ -176,7 +181,7 @@ def _extended_seq_idx(
         pos = cp_ctx.full_position_ids.to(device=device)
         if pos.shape[0] == 1 and batch_size > 1:
             pos = pos.expand(batch_size, -1)
-        full_seq_idx = (pos == 0).to(torch.int32).cumsum(dim=-1)
+        full_seq_idx = (pos == 0).cumsum(dim=-1, dtype=torch.int32)
     start = cp_ctx.q_offset
     end = start + local_seq_len
     if start >= halo_len:
@@ -261,9 +266,9 @@ class Inkling2ShortConvCP(nn.Module):
         halo_len = kernel_size - 1
 
         masked = inkling2_loop_modeling.apply_mask_to_padding_states(hidden_states.float(), conv_mask)
-        x = masked.transpose(1, 2)  # [B, C, S_local]
-        halo = cp_halo_left(x, halo_len, cp_ctx.cp_group)
-        extended = torch.cat([halo, x], dim=-1)  # [B, C, halo_len + S_local]
+        halo = cp_halo_left(masked.transpose(1, 2), halo_len, cp_ctx.cp_group)
+        # causal-conv1d with seq_idx requires channel stride 1.
+        extended = torch.cat([halo.transpose(1, 2), masked], dim=1).contiguous().transpose(1, 2)
         ext_seq_idx = _extended_seq_idx(
             cp_ctx, batch_size, seq_len, halo_len, hidden_states.device, kwargs.get("seq_idx")
         )
@@ -283,10 +288,8 @@ class Inkling2ShortConvCP(nn.Module):
 
         weight = conv.conv1d.weight.squeeze(1).float()
         bias = conv.conv1d.bias.float() if conv.conv1d.bias is not None else None
-        if extended.is_cuda and getattr(inkling2_loop_modeling, "causal_conv1d_fn", None) is not None:
-            conv_out = inkling2_loop_modeling.causal_conv1d_fn(
-                extended, weight, bias, seq_idx=ext_seq_idx
-            )[:, :, -seq_len:]
+        if extended.is_cuda and hidden_size % 8 == 0 and 2 <= kernel_size <= 4 and causal_conv1d_fn is not None:
+            conv_out = causal_conv1d_fn(extended, weight, bias, seq_idx=ext_seq_idx)[:, :, -seq_len:]
         else:
             conv_out = _causal_conv1d_fallback(extended, weight, bias, ext_seq_idx, kernel_size)
         out = (conv_out.transpose(1, 2) + hidden_states.float()) / math.sqrt(kernel_size + 1)
@@ -378,12 +381,11 @@ class Inkling2AllGatherAttentionCP(nn.Module):
         key_states = cp_all_gather_seq(key_states, cp_ctx.cp_group, dim=2)
         value_states = cp_all_gather_seq(value_states, cp_ctx.cp_group, dim=2)
 
-        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-            orig.config._attn_implementation, inkling2_modeling.eager_attention_forward
+        position_bias = orig.relative_position_bias(
+            hidden_states, relative_distance, kwargs["position_ids"], compact=True
         )
-        position_bias = orig.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = orig.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
-        attn_output, attn_weights = attention_interface(
+        attn_output, attn_weights = inkling2_relative_flex_attention(
             orig,
             query_states,
             key_states,

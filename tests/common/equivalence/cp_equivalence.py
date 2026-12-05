@@ -19,13 +19,16 @@ from accelerate import PartialState
 from transformers.trainer_utils import enable_full_determinism
 
 from halo.distributed.context_parallel import ulysses_attention as cp_attention
+from halo.distributed.context_parallel.config import CPConfig
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP
 from halo.distributed.context_parallel.sequence_chunks import split_sequence_for_cp
-from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
+from halo.models.attention.inkling2_relative_flex import register_inkling2_relative_flex
+from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec_for_config
 from tests.common.distributed import init_distributed, teardown_distributed
 from tests.common.ep_reference import random_token_batch
 from tests.common.equivalence.revisions import (
@@ -51,6 +54,7 @@ from tests.common.equivalence.tensor_records import (
     record_deltas,
     record_paths,
 )
+from tests.common.inkling2 import excite_messages
 from tests.common.models import TINY_MISTRAL4_CONFIG, TINY_QWEN35_MOE_CONFIG
 from tests.common.parallelism import single_process_ep_config
 from tests.common.repo import REPO_ROOT
@@ -91,6 +95,8 @@ FAMILIES: dict[str, CPFamily] = {
     "qwen3_moe": CPFamily(TINY_MOE_FAMILIES["qwen3_moe"]),
     "qwen3_vl": CPFamily(TINY_QWEN3_VL_FAMILY, moe=False),
     "gpt_oss": CPFamily(TINY_MOE_FAMILIES["gpt_oss"]),
+    "inkling2_text": CPFamily(TINY_MOE_FAMILIES["inkling2_text"]),
+    "inkling2_loop_text": CPFamily(TINY_MOE_FAMILIES["inkling2_loop_text"]),
     "bailing_moe": CPFamily(TINY_MOE_FAMILIES["bailing_moe"]),
     "cohere2_moe": CPFamily(TINY_MOE_FAMILIES["cohere2_moe"]),
     "glm4_moe_lite": CPFamily(TINY_MOE_FAMILIES["glm4_moe_lite"]),
@@ -111,6 +117,7 @@ FAMILIES: dict[str, CPFamily] = {
         {"layer_types": ["full_attention"] * TINY_QWEN35_MOE_CONFIG["num_hidden_layers"]},
     ),
 }
+ATTENTION_WRAPPERS = tuple(set(ULYSSES_ATTENTION_MAP.values()))
 
 
 class _Captured(Exception):
@@ -160,18 +167,20 @@ def tiny_model(name: str, tier: str, device, **overrides) -> torch.nn.Module:
     family = FAMILIES[name]
     torch.manual_seed(SEED)
     model = tiny_family_model(family.tiny, overrides={**family.overrides, **overrides})
-    model.config._attn_implementation = DEFAULT_ATTN_IMPLEMENTATION
-    apply_sinks_policy(
-        model, model.config, policy=SinksPolicy.NEUTRALIZED, attn_implementation=DEFAULT_ATTN_IMPLEMENTATION
-    )
+    backend = DEFAULT_ATTN_IMPLEMENTATION
+    if find_moe_family_spec_for_config(model.config) in (INKLING2, INKLING2_LOOP):
+        apply_inkling2_patches()
+        backend = register_inkling2_relative_flex() if tier == "gpu" else "eager"
+    model.config._attn_implementation = backend
+    apply_sinks_policy(model, model.config, policy=SinksPolicy.NEUTRALIZED, attn_implementation=backend)
     return model.to(device=device, dtype=DTYPE[tier])
 
 
-def _first_attention(module: torch.nn.Module) -> UlyssesAttention:
-    return next(child for child in module.modules() if isinstance(child, UlyssesAttention))
+def _first_attention(module: torch.nn.Module) -> torch.nn.Module:
+    return next(child for child in module.modules() if isinstance(child, ATTENTION_WRAPPERS))
 
 
-def _nudge(attention: UlyssesAttention) -> None:
+def _nudge(attention: torch.nn.Module) -> None:
     """The negative control: the attention's first weight element moved by a few ulps."""
     weight = next(attention.parameters())
     finfo = torch.finfo(weight.dtype)
@@ -182,7 +191,11 @@ def _nudge(attention: UlyssesAttention) -> None:
 
 def decoder_attention_inputs(model: torch.nn.Module, input_ids, position_ids) -> dict:
     """The keyword inputs the decoder hands its first attention layer, the forward stopped there."""
-    attention = next(module for module in model.modules() if type(module).__name__ in ULYSSES_ATTENTION_MAP)
+    attention = (
+        _first_attention(model)
+        if isinstance(model, UlyssesModel)
+        else next(module for module in model.modules() if type(module).__name__ in ULYSSES_ATTENTION_MAP)
+    )
     captured = {}
 
     def capture(_module, _args, kwargs):
@@ -198,6 +211,24 @@ def decoder_attention_inputs(model: torch.nn.Module, input_ids, position_ids) ->
     return captured
 
 
+@torch.no_grad()
+def assert_inkling2_cp_parity(rank: int, family: str) -> None:
+    """Gloo worker: a document crosses the rank seam and another begins exactly on it."""
+    model = tiny_model(family, "cpu", "cpu").eval()
+    excite_messages(model)
+    ids = torch.randint(3, 500, (1, 48))
+    cases = ((15, 12, 21), (15, 9, 7, 17))
+    expected = [
+        torch.cat([model(input_ids=piece, use_cache=False).logits for piece in ids.split(lengths, dim=1)], dim=1)
+        for lengths in cases
+    ]
+    wrapper = UlyssesModel(model, CPConfig(CP_SIZE, stage_world_size=CP_SIZE, stage_base_rank=0, nvlink_domain_size=2))
+    for lengths, full in zip(cases, expected, strict=True):
+        positions = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+        actual = wrapper(input_ids=ids, position_ids=positions, use_cache=False).logits
+        torch.testing.assert_close(actual, full.chunk(CP_SIZE, dim=1)[rank], atol=1e-4, rtol=1e-4)
+
+
 def _attention_case(name: str, cp_config, *, tier: str, device, perturb: bool) -> tuple[Tensors, Orders]:
     model = tiny_model(name, tier, device)
     hidden_size = model.get_input_embeddings().embedding_dim
@@ -205,18 +236,14 @@ def _attention_case(name: str, cp_config, *, tier: str, device, perturb: bool) -
     vocab_size = model.get_input_embeddings().num_embeddings
     input_ids = torch.randint(0, vocab_size, (BATCH, SEQ), generator=generator).to(device)
     positions = torch.arange(SEQ, device=device).unsqueeze(0).expand(BATCH, -1)
-    local_positions = split_sequence_for_cp(positions, cp_config)
-    inputs = decoder_attention_inputs(model, split_sequence_for_cp(input_ids, cp_config), local_positions)
-    attention = _first_attention(UlyssesModel(model, cp_config))
+    wrapped = UlyssesModel(model, cp_config)
+    inputs = decoder_attention_inputs(wrapped, input_ids, positions)
+    attention = _first_attention(wrapped)
     if perturb:
         _nudge(attention)
     hidden = torch.randn(BATCH, SEQ, hidden_size, generator=generator).to(device=device, dtype=DTYPE[tier])
     local_hidden = split_sequence_for_cp(hidden, cp_config).requires_grad_()
-    output = attention(
-        hidden_states=local_hidden,
-        position_embeddings=inputs["position_embeddings"],
-        position_ids=inputs.get("position_ids"),
-    )[0]
+    output = attention(**(inputs | {"hidden_states": local_hidden}))[0]
     cotangent = torch.randn(BATCH, SEQ, output.shape[-1], generator=generator).to(device=device, dtype=output.dtype)
     (output.float() * split_sequence_for_cp(cotangent, cp_config).float()).sum().backward()
     tensors = {"output": output, f"{GRADIENT_PREFIX}hidden_states": local_hidden.grad}

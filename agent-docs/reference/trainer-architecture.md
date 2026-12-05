@@ -110,7 +110,7 @@ them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
 | `ClassificationTrainer` | `Trainer` | No | Yes |
 | `DistributedOnlineGRPOTrainer` | `GRPOTrainer` | No | No |
 | `DistributedSDPGTrainer` | `DistributedOnlineGRPOTrainer` | No | No |
-| `DistributedAsyncEnvironmentalGRPOTrainer` | `GRPOTrainer` | No | No |
+| `DistributedAsyncEnvironmentalGRPOTrainer` | `GRPOTrainer` | Yes ([chunked text scoring](../parallelism/context-parallelism.md#loss-computation)) | No |
 | `DistributedTeacherDistillationTrainer` | `Trainer` | No | No |
 | `DistributedSelfDistillationTrainer` | `DistributedSFTTrainer` | No | No |
 | `EmbeddingTrainer` | `SentenceTransformerTrainer` | No | No |
@@ -151,8 +151,8 @@ Every PP-refusing trainer declares its own `PP_REFUSAL` text.
 **CP** works only where the loss is computable from a sequence chunk. The rest keep the default
 `SUPPORTS_CP = False`.
 
-The reasons: the trainer uses `logits_to_keep` (Async GRPO with Environments), needs global
-log-probability sums (DPO, KTO), needs full-sequence pooling (classification, reward, embedding),
+The reasons: the trainer needs global log-probability sums (DPO, KTO), needs full-sequence pooling
+(classification, reward, embedding),
 wraps two models (distillation), or runs a separate-length privileged-teacher or rollout sequence
 (self distillation, SDPG, online GRPO).
 

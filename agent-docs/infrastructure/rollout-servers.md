@@ -354,7 +354,9 @@ Refused at construction, with the reason in the message:
 
 - vLLM for any family but Inkling 2 (not Inkling-2-Mini), vLLM without `rollout_adapter_dir`, and a
   `weight_sync_refusal` family on a backend outside its `adapter_sync_backends`
-- `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP, PP and CP
+- `routing_replay: rollout`, a `model_name` that is unset or holds a colon, QLoRA, TP and PP
+- CP except on the Transformers server with Ulysses-wrapped PEFT adapters; live export removes the CP wrapper levels
+  before converting to Hub paths
 - native expert LoRA, which only `halo:vllm-0.1.dev25249` serves, on Inkling 2's experts at the attention adapters'
   rank and scaling ([Inkling 2](../models/inkling2.md#rollouts))
 - a LoRA variant (DoRA and every other `LoraConfig` field PEFT tags as one), `lora_bias`, `modules_to_save`,

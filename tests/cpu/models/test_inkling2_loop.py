@@ -18,8 +18,6 @@ from transformers.core_model_loading import Inkling2LoopMergeMessageQueries
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.model_flops import _linear_flops_per_token, estimate_rank_flops
 from halo.callbacks.moe_metrics import MoEMetricsCallback
-from halo.distributed.context_parallel.config import CPConfigError
-from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP, frozen_bank_families
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
@@ -39,6 +37,8 @@ from halo.models.introspection.loops import layer_passes, parameter_calls
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
 from tests.common.ep_reference import ep_layers
+from tests.common.equivalence.cp_equivalence import assert_inkling2_cp_parity
+from tests.common.gloo import run_gloo_ranks
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.parallelism import make_parallelism_config, single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
@@ -76,7 +76,6 @@ def test_the_family_claims_minis_spellings_and_block():
     assert MOE_LAYER_MAP["Inkling2LoopSparseMoeBlock"] is EPInkling2LoopMoELayer
     assert INKLING2_LOOP in frozen_bank_families()
     assert INKLING2_LOOP.frozen_expert_slots == INKLING2.frozen_expert_slots
-    # No engine run serves Mini's adapters, and a replayed selection would need one per pass.
     assert INKLING2_LOOP.adapter_sync_backends == ("transformers",)
     assert not INKLING2_LOOP.supports_routing_replay
 
@@ -308,11 +307,8 @@ def test_pp_refuses_mini_by_name():
         reject_unsupported_pp_structure(model)
 
 
-def test_cp_refuses_minis_convolutions_by_name():
-    with torch.device("meta"):
-        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
-    with pytest.raises(CPConfigError, match="Inkling2Loop(Dynamic)?ShortConvolution"):
-        reject_unsupported_ulysses_model(model, 2)
+def test_cp_preserves_minis_looped_layers_and_document_boundaries():
+    run_gloo_ranks(assert_inkling2_cp_parity, 2, "inkling2_loop_text")
 
 
 def test_tp_refuses_minis_attention():

@@ -28,6 +28,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from tests.common.distributed import world_mean, world_spread
 from tests.common.ep_reference import random_token_batch
 from tests.common.equivalence.cp_equivalence import (
+    ATTENTION_WRAPPERS,
     BATCH,
     CP_SIZE,
     FAMILIES,
@@ -71,24 +72,20 @@ def attention_checks(model: nn.Module, cp_config, ids, metrics: dict) -> dict[st
     batch = ids.shape[0]
     positions = torch.arange(SEQ, device=ids.device).unsqueeze(0).expand(batch, -1)
     full_inputs = decoder_attention_inputs(model, ids, positions)
-    local_inputs = decoder_attention_inputs(
-        model, split_sequence_for_cp(ids, cp_config), split_sequence_for_cp(positions, cp_config)
-    )
-    attention = copy.deepcopy(next(m for m in model.modules() if type(m).__name__ in ULYSSES_ATTENTION_MAP))
+    clone = copy.deepcopy(model)
+    attention = next(m for m in clone.modules() if type(m).__name__ in ULYSSES_ATTENTION_MAP)
     with torch.no_grad():
         for weight in attention.parameters():
             if weight.dim() == 2:
                 weight.mul_(ATTENTION_WEIGHT_GAIN)
-    wrapper = ULYSSES_ATTENTION_MAP[type(attention).__name__](attention, cp_config.process_group, CP_SIZE)
     hidden = torch.randn(batch, SEQ, model.get_input_embeddings().embedding_dim, device=ids.device, dtype=model.dtype)
     dist.broadcast(hidden, src=0)
     with torch.no_grad():
         reference = attention(**(full_inputs | {"hidden_states": hidden}))[0]
-        local = wrapper(
-            hidden_states=split_sequence_for_cp(hidden, cp_config),
-            position_embeddings=local_inputs["position_embeddings"],
-            position_ids=local_inputs.get("position_ids"),
-        )[0]
+        cp_model = UlyssesModel(clone, cp_config)
+        local_inputs = decoder_attention_inputs(cp_model, ids, positions)
+        wrapper = next(m for m in cp_model.modules() if isinstance(m, ATTENTION_WRAPPERS))
+        local = wrapper(**(local_inputs | {"hidden_states": split_sequence_for_cp(hidden, cp_config)}))[0]
     gathered = [torch.empty_like(local) for _ in range(CP_SIZE)]
     dist.all_gather(gathered, local.contiguous(), group=cp_config.process_group)
     cp_output = torch.cat(gathered, dim=1)
@@ -275,7 +272,7 @@ def compare_with_reference(
     checks |= checker.before_wrap(ctx, model, ids, labels, cp_config.process_group)
 
     cp_model = UlyssesModel(model, cp_config)
-    wrapped = sum(isinstance(module, UlyssesAttention) for module in cp_model.modules())
+    wrapped = sum(isinstance(module, ATTENTION_WRAPPERS) for module in cp_model.modules())
     log(f"  wrapped attention layers: {wrapped}/{attention_layers}")
     checks["every_attention_layer_wrapped"] = attention_layers > 0 and wrapped == attention_layers
     cp_loss = cp_model(input_ids=ids, labels=labels, use_cache=False).loss
