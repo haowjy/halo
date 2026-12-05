@@ -5,13 +5,14 @@ import contextlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from writing_assistant.episode import CallRecord, Episode
+from writing_assistant.episode.model import norm_path
 from writing_assistant.episode.repetition import repetition_loop
 from writing_assistant.episode.store import Task, assert_train_split
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
@@ -29,11 +30,12 @@ from halo.environments.tools.accounting import initial_tool_counters
 from halo.inference.openai_client import build_openai_client
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
-from recipes.writing_assistant.compaction import Compaction
+from recipes.writing_assistant.compaction import Compaction, message_tokens
 from recipes.writing_assistant.dataset import JSON_FIELDS, WORKSPACE_FIELDS, reject_private, workspace_only
 from recipes.writing_assistant.live_author import (
     LIVE_AUTHOR_CAST,
     LiveAuthorSession,
+    author_excluded_paths,
     build_author_system_prompt,
     make_meld_scorer,
 )
@@ -79,6 +81,12 @@ class _Delivery(Message):
     brief: str = ""
 
 
+@dataclass(slots=True)
+class _PendingCompaction:
+    plan: Compaction.Plan
+    prompt_index: int
+
+
 @dataclass
 class _Situation:
     episode: Episode
@@ -93,6 +101,7 @@ class _Situation:
     last_stall: tuple[tuple[str, str], ...] = ()
     consecutive_stalls: int = 0
     compactions: int = 0
+    pending_compaction: _PendingCompaction | None = None
     repetition: dict[str, int | float] | None = None
     meld: dict[str, Any] | None = None
     live_author: LiveAuthorSession | None = None
@@ -153,6 +162,21 @@ def _should_run_meld(task: dict[str, Any]) -> bool:
     return task.get("kind") in _MELD_KINDS
 
 
+def _norm(path: Any) -> str:
+    try:
+        return norm_path(str(path))
+    except ValueError:
+        return str(path)
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None]
+    return []
+
+
 def _check_pen_scope(
     pen_scope: dict[str, Any] | None,
     starting_files: dict[str, str],
@@ -167,10 +191,11 @@ def _check_pen_scope(
     if mode == "new_file_only":
         return all(path not in starting_files for path in writes)
     if mode == "span_local":
-        target = pen_scope.get("path", "")
+        raw_target = pen_scope.get("path", "")
+        target = _norm(raw_target) if raw_target else ""
         before = pen_scope.get("before_anchor", "")
         after = pen_scope.get("after_anchor", "")
-        if any(path != target for path in writes):
+        if any(_norm(path) != target for path in writes):
             return False
         if target not in writes:
             return True
@@ -197,57 +222,96 @@ def _check_deterministic_checks(
     episode: Episode,
     lines: list[str],
     writes: dict[str, str | None],
+    *,
+    files_only_for_contain: bool = False,
 ) -> tuple[bool, float]:
     """Evaluate optional Task Maker payload['deterministic_checks']. Returns (all_ok, pass_rate)."""
     if not isinstance(checks, dict) or not checks:
         return True, 1.0
-    deliverable = "\n".join([*lines, *(text for text in writes.values() if text)]).casefold()
-    subject_reads: set[str] = set()
+    written_text = "\n".join(text for text in writes.values() if text).casefold()
+    all_deliverable = "\n".join([*lines, *(text for text in writes.values() if text)]).casefold()
+    contain_target = written_text if files_only_for_contain else all_deliverable
+
+    subject_touched: set[str] = set()
     for event in episode.events:
-        if (
-            event.kind == "tool"
-            and episode.actors.get(event.actor) == SUBJECT
-            and event.data.get("name") == "read"
-            and (res := event.data.get("result"))
-            and res.get("ok")
-            and res.get("path")
-        ):
-            subject_reads.add(str(res["path"]).lstrip("./"))
+        if event.kind != "tool" or episode.actors.get(event.actor) != SUBJECT:
+            continue
+        res = event.data.get("result")
+        if not isinstance(res, Mapping) or not res.get("ok"):
+            continue
+        name = event.data.get("name")
+        args = event.data.get("args") if isinstance(event.data.get("args"), Mapping) else {}
+        if name == "read":
+            path = res.get("path") or args.get("path")
+            if path:
+                subject_touched.add(_norm(path))
+        elif name == "grep":
+            for match in res.get("matches") or ():
+                if isinstance(match, Mapping) and match.get("path"):
+                    subject_touched.add(_norm(match["path"]))
+        elif name in ("edit", "write", "delete"):
+            path = res.get("path") or args.get("path")
+            if path:
+                subject_touched.add(_norm(path))
+        elif name == "move":
+            for key in ("src", "dst"):
+                path = res.get(key) or args.get(key)
+                if path:
+                    subject_touched.add(_norm(path))
     for actor, cast in episode.actors.items():
         if cast == SUBJECT:
             for path in episode.state.get("file_reads", {}).get(actor, {}):
-                subject_reads.add(str(path).lstrip("./"))
-    norm_writes = {path.lstrip("./") for path in writes}
+                subject_touched.add(_norm(path))
+    norm_writes = {_norm(path) for path in writes}
 
     total = 0
     passed = 0
-    for needle in checks.get("must_contain") or ():
+    for needle in _as_str_list(checks.get("must_contain")):
         total += 1
-        if str(needle).casefold() in deliverable:
+        if needle.casefold() in contain_target:
             passed += 1
-    for needle in checks.get("must_not_contain") or ():
+    for needle in _as_str_list(checks.get("must_not_contain")):
         total += 1
-        if str(needle).casefold() not in deliverable:
+        if needle.casefold() not in all_deliverable:
             passed += 1
-    for path in checks.get("must_not_read") or ():
+    for path in _as_str_list(checks.get("must_not_read")):
         total += 1
-        if str(path).lstrip("./") not in subject_reads:
+        if _norm(path) not in subject_touched:
             passed += 1
-    for path in checks.get("must_leave_unchanged") or ():
+    for path in _as_str_list(checks.get("must_leave_unchanged")):
         total += 1
-        if str(path).lstrip("./") not in norm_writes:
+        if _norm(path) not in norm_writes:
             passed += 1
     if total == 0:
         return True, 1.0
     return passed == total, passed / total
 
 
-def _meld_prose(episode: Episode, device: str) -> dict[str, Any] | None:
-    """Score subject-written prose with odeveloper/meld (MIT); returns None if no prose."""
-    own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
-    parts = [e.data["text"].strip() for e in own if e.kind == "say" and e.data["text"].strip()]
-    parts.extend(text.strip() for text in _subject_writes(episode).values() if text is not None and text.strip())
-    joined = "\n\n".join(parts)
+def _added_paragraphs(before: str | None, after: str) -> str:
+    """Return only paragraphs in `after` that did not appear verbatim in `before`."""
+    if not before:
+        return after.strip()
+    old_paras = {p.strip() for p in re.split(r"\n\s*\n", before) if p.strip()}
+    new_paras = [p.strip() for p in re.split(r"\n\s*\n", after) if p.strip() and p.strip() not in old_paras]
+    return "\n\n".join(new_paras)
+
+
+def _meld_prose(episode: Episode, starting_files: Mapping[str, str], device: str) -> dict[str, Any] | None:
+    """Score only subject-written prose with odeveloper/meld (MIT); returns None if no prose."""
+    writes = _subject_writes(episode)
+    file_parts: list[str] = []
+    for path, text in writes.items():
+        if text is None or not text.strip():
+            continue
+        added = _added_paragraphs(starting_files.get(path), text)
+        if added:
+            file_parts.append(added)
+    if file_parts:
+        joined = "\n\n".join(file_parts)
+    else:
+        own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
+        parts = [e.data["text"].strip() for e in own if e.kind == "say" and e.data["text"].strip()]
+        joined = "\n\n".join(parts)
     if not joined:
         return None
     from writing_assistant.llm.meld import score_meld  # noqa: PLC0415 - lazy import when meld_weight > 0
@@ -292,7 +356,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
     EPISODE_FACTS = (
         "clean_completion",
         "subject_output",
-        "required_artefact",
+        "required_artifact",
         "canon_off",
         *(f"{check}_off" for check in _SWITCHABLE),
     )
@@ -315,6 +379,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         compaction_context_window: int = 0,
         compaction_reserve_tokens: int = 16384,
         compaction_keep_recent_tokens: int = 20000,
+        compaction_reply_budget: int | None = None,
+        compaction_mode: str = "policy",
         meld_weight: float = 0.0,
         meld_device: str = "cpu",
         live_author: bool = False,
@@ -336,7 +402,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         self._counterpart_api_key_env = counterpart_api_key_env
         self._counterpart_client = (
             _counterpart_client(counterpart_url, counterpart_model, counterpart_api_key_env)
-            if counterpart_url and counterpart_model
+            if counterpart_url and counterpart_model and not live_author
             else None
         )
         self._live_author_client = None
@@ -372,6 +438,15 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         self._live_author_meld_best_of = live_author_meld_best_of
         self._live_author_temperature = float(live_author_temperature)
         self._live_author_retry_temperature = float(live_author_retry_temperature)
+        if compaction_mode not in ("policy", "deterministic"):
+            raise ValueError(f"compaction_mode must be 'policy' or 'deterministic', got {compaction_mode!r}")
+        self._compaction_mode = compaction_mode
+        self._compaction_context_window = compaction_context_window
+        if compaction_reply_budget is not None:
+            require_int(owner, ge=0, compaction_reply_budget=compaction_reply_budget)
+        self._compaction_reply_budget = (
+            compaction_reserve_tokens // 2 if compaction_reply_budget is None else compaction_reply_budget
+        )
         self._compaction = None
         if compaction_context_window:
             self._compaction = Compaction(
@@ -380,7 +455,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     def verify_backend(self) -> None:
         super().verify_backend()
-        if self._counterpart_client is not None:
+        if self._counterpart_url and self._counterpart_model:
             key = "unused"
             if self._counterpart_api_key_env:
                 key = os.environ[self._counterpart_api_key_env]
@@ -424,7 +499,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if isinstance(message, Compaction.Snapshot):
                 if message.actor == actor:
                     snapshot = message
-                    history = [(i, item) for i, item in history if i >= snapshot.keep_from]
+                    history = [
+                        (i, item)
+                        for i, item in history
+                        if i >= snapshot.keep_from and not (snapshot.skip_start <= i < snapshot.skip_end)
+                    ]
             elif owner == actor:
                 history.append((index, message))
         return snapshot, history
@@ -438,10 +517,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         return super().observation_view(brief + Compaction.render(snapshot, [message for _, message in history]))
 
     def _compact(self, trajectory: Trajectory, state: _Situation) -> None:
-        if self._compaction is None:
+        if self._compaction is None or state.pending_compaction is not None:
             return
         snapshot, history = self._actor_history(trajectory.messages, state.actor)
-        compacted = self._compaction.snapshot(
+        planned = self._compaction.plan(
             state.actor,
             state.episode.state["system_prompts"][state.actor],
             snapshot,
@@ -449,16 +528,28 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             next_index=len(trajectory.messages) + 1,
             carry_reasoning=self.carry_reasoning,
         )
-        if compacted is not None:
+        if planned is None:
+            return
+        has_history_lookup = any(tool["function"]["name"] == "history_lookup" for tool in state.schemas)
+        prompt_msg = Compaction.prompt_message(planned.actor, has_history_lookup=has_history_lookup)
+        fits_window = (
+            planned.current_prompt_tokens + message_tokens(prompt_msg) + self._compaction_reply_budget
+            <= self._compaction_context_window
+        )
+        has_turn_budget = trajectory.num_turns + 1 < self.max_turns
+        if self._compaction_mode == "deterministic" or not fits_window or not has_turn_budget:
             # The marker belongs to this actor's prefix, so a replay of an earlier turn sees the same prompt it saw live.
-            trajectory.add_message(compacted)
+            trajectory.add_message(planned.to_snapshot())
             state.compactions += 1
+            return
+        state.pending_compaction = _PendingCompaction(plan=planned, prompt_index=len(trajectory.messages))
+        trajectory.add_message(prompt_msg)
 
     def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
         return super().rollout_metrics(trajectory) | trajectory.info.get(_OUTCOMES, {})
 
     def _reset_single(self, prompt, context=None):
-        if self._counterpart is not None:
+        if self._counterpart is not None or self._live_author:
             raise ValueError("Use reset_async and step_async with a live counterpart.")
         return asyncio.run(self._reset_single_async(prompt, context))
 
@@ -524,6 +615,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     if self._live_author_meld_best_of >= 2
                     else None
                 ),
+                excluded_paths=author_excluded_paths(task.payload),
             )
         state = _Situation(
             episode, row["files"], acl.copy(), _active_judges(task, episode), live_author=live_author_session
@@ -561,9 +653,15 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             # The scan is pure Python over the whole episode; off the loop it does not stall the actor's other
             # episodes. Grading runs synchronously right after this step returns.
             state.repetition = await asyncio.to_thread(_repetition, state.episode)
-            if self._meld_weight > 0.0 and _should_run_meld(state.episode.state["task"]):
+            if (
+                self._meld_weight > 0.0
+                and state.episode.status != "failed"
+                and _should_run_meld(state.episode.state["task"])
+            ):
                 async with self._meld_semaphore:
-                    state.meld = await asyncio.to_thread(_meld_prose, state.episode, self._meld_device)
+                    state.meld = await asyncio.to_thread(
+                        _meld_prose, state.episode, state.starting_files, self._meld_device
+                    )
         return outcome
 
     async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
@@ -573,6 +671,22 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         ):
             raise ValueError("The rollout engine must return sampled prompt IDs for the actor's tools and history.")
         state = trajectory.info[_STATE]
+        if state.pending_compaction is not None:
+            pending = state.pending_compaction
+            state.pending_compaction = None
+            summary = action.strip()[: pending.plan.max_chars] or pending.plan.fallback_summary
+            trajectory.add_message(
+                Compaction.Snapshot(
+                    role="user",
+                    content=summary,
+                    actor=pending.plan.actor,
+                    keep_from=pending.plan.keep_from,
+                    skip_start=pending.prompt_index,
+                    skip_end=len(trajectory.messages),
+                )
+            )
+            state.compactions += 1
+            return StepOutcome(trajectory, 0.0, False, False, {})
         episode = state.episode
         last_turn = bool(context.get(LAST_TURN_KEY))
         if context.get("finish_reason") in ENGINE_CUT_FINISH_REASONS:
@@ -710,7 +824,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         pen_mode = pen_scope.get("mode", "write_any") if isinstance(pen_scope, dict) else "write_any"
         pen_scope_ok = _check_pen_scope(pen_scope, state.starting_files, writes_map)
         det_checks = task["payload"].get("deterministic_checks")
-        det_ok, det_rate = _check_deterministic_checks(det_checks, episode, lines, writes_map)
+        det_ok, det_rate = _check_deterministic_checks(
+            det_checks,
+            episode,
+            lines,
+            writes_map,
+            files_only_for_contain=(kind != "roleplay" and pen_mode != "read_only"),
+        )
         complete = (
             trajectory.info[COMPLETED_KEY] and not trajectory.truncated and not trajectory.info.get("unrecovered_turn")
         )
@@ -759,7 +879,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             SOLVE_RATE_KEY: float(success),
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
-            "outcome/required_artefact": float(required),
+            "outcome/required_artifact": float(required),
             "outcome/pen_scope_ok": float(pen_scope_ok),
             "outcome/deterministic_checks_ok": float(det_ok),
             "outcome/deterministic_checks_rate": float(det_rate),

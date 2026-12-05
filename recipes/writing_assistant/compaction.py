@@ -6,9 +6,15 @@ from dataclasses import dataclass, replace
 from halo.environments.episodes.messages import Message, engine_view
 
 _HEADER = "[Compacted earlier turns]"
+_COMPACTION_PROMPT_BASE = (
+    "Context is being compacted. Summarize the earlier turns so you can continue seamlessly: "
+    "decisions made, files created or edited, canon facts, open threads, and what the author asked for."
+)
+_HISTORY_LOOKUP_HINT = " You can use `history_lookup` later if you need exact wording from earlier turns."
+_COMPACTION_PROMPT_TAIL = " Reply with plain text only (no tool calls) and stay concise."
 
 
-def _tokens(message: Message) -> int:
+def message_tokens(message: Message) -> int:
     body = message.content + (message.thinking or "") + (message.name or "") + (message.tool_call_id or "")
     if message.tool_calls:
         body += json.dumps(message.tool_calls, ensure_ascii=False)
@@ -52,14 +58,49 @@ class Compaction:
     prompt_tokens: int
     keep_recent_tokens: int
 
+    @dataclass(frozen=True, slots=True)
+    class Plan:
+        actor: str
+        keep_from: int
+        memory_tokens: int
+        fallback_summary: str
+        current_prompt_tokens: int
+
+        @property
+        def max_chars(self) -> int:
+            return self.memory_tokens * 4
+
+        def to_snapshot(self) -> "Compaction.Snapshot":
+            return Compaction.Snapshot(
+                role="user",
+                content=self.fallback_summary,
+                actor=self.actor,
+                keep_from=self.keep_from,
+            )
+
+    @dataclass(slots=True)
+    class Prompt(Message):
+        actor: str = ""
+
     @dataclass(slots=True)
     class Snapshot(Message):
         actor: str = ""
         keep_from: int = 0
+        skip_start: int = -1
+        skip_end: int = -1
 
     def __post_init__(self) -> None:
         if not 0 <= self.keep_recent_tokens < self.prompt_tokens:
             raise ValueError("Compaction needs 0 <= keep recent < context window minus reserve.")
+
+    @classmethod
+    def prompt_message(cls, actor: str, *, has_history_lookup: bool = True) -> Prompt:
+        hint = _HISTORY_LOOKUP_HINT if has_history_lookup else ""
+        return cls.Prompt(
+            role="user",
+            content=f"{_COMPACTION_PROMPT_BASE}{hint}{_COMPACTION_PROMPT_TAIL}",
+            actor=actor,
+        )
 
     @staticmethod
     def render(snapshot: Snapshot | None, history: list[Message]) -> list[Message]:
@@ -70,7 +111,7 @@ class Compaction:
             return [replace(history[0], content=f"{summary}\n\n{history[0].content}"), *history[1:]]
         return [Message.user(summary), *history]
 
-    def snapshot(
+    def plan(
         self,
         actor: str,
         brief: str,
@@ -79,18 +120,19 @@ class Compaction:
         *,
         next_index: int,
         carry_reasoning: bool,
-    ) -> Snapshot | None:
+    ) -> Plan | None:
         if not history:
             return None
         visible = engine_view([message for _, message in history], carry_reasoning)
-        sizes = list(map(_tokens, visible))
-        brief_tokens = _tokens(Message.system(brief))
-        summary_tokens = _tokens(Message.user(_HEADER + (prior.content if prior else "")))
-        if brief_tokens + sum(sizes) + (summary_tokens if prior else 0) <= self.prompt_tokens:
+        sizes = list(map(message_tokens, visible))
+        brief_tokens = message_tokens(Message.system(brief))
+        summary_tokens = message_tokens(Message.user(_HEADER + (prior.content if prior else "")))
+        current_prompt_tokens = brief_tokens + sum(sizes) + (summary_tokens if prior else 0)
+        if current_prompt_tokens <= self.prompt_tokens:
             return None
 
         # Reserve at most a quarter of the prompt for memory, leaving room for both memory and recent turns.
-        room = self.prompt_tokens - brief_tokens - _tokens(Message.user(_HEADER))
+        room = self.prompt_tokens - brief_tokens - message_tokens(Message.user(_HEADER))
         if room < 0:
             raise ValueError(f"{actor}: the actor brief leaves no room for compaction.")
         memory_tokens = min(1024, room // 4)
@@ -117,4 +159,10 @@ class Compaction:
             if remaining <= 0:
                 break
         keep_from = history[cut][0] if cut < len(history) else next_index
-        return self.Snapshot(role="user", content="\n".join(reversed(selected)), actor=actor, keep_from=keep_from)
+        return self.Plan(
+            actor=actor,
+            keep_from=keep_from,
+            memory_tokens=memory_tokens,
+            fallback_summary="\n".join(reversed(selected)),
+            current_prompt_tokens=current_prompt_tokens,
+        )

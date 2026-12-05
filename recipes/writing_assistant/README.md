@@ -51,7 +51,7 @@ torchrun --nproc_per_node=4 --module recipes.writing_assistant.train \
   recipes/writing_assistant/grpo-gemma4.yaml
 ```
 
-The environment pays for clean completion with the requested artefact. It
+The environment pays for clean completion with the requested artifact. It
 charges text repetition, repeated tool errors, and no-op writes. Six
 consecutive stalled turns end the episode by default. In the Gemma recipe,
 uncomment the `judge` term to score all three writing criteria in one request
@@ -93,8 +93,10 @@ leave 15 minutes between the episode deadline and the collective watchdog.
 
 One trainer rank collects two groups of four episodes per step and
 prefetches one round. A single tied group can be dropped without emptying
-the step. When an actor's history exceeds an estimated 24,576 input tokens,
-the environment summarizes older turns and keeps up to 12,000 recent
+the step. When an actor's history exceeds an estimated 12,288 input tokens,
+the environment summarizes older turns (via policy-written compaction, falling
+back to deterministic beats if a compaction request would exceed the 16,384-token
+window or the episode's final turn) and keeps up to 4,096 recent
 tokens without splitting tool calls from their replies. The EP1 H200 trainer drops turn rows whose prompt and completion total over
 16,384 tokens and leaves `packed_microbatch_tokens` unset so each micro-batch
 forwards a single turn row (strictly ≤ 16,384 tokens); packing would relax past
