@@ -55,20 +55,6 @@ _UNSUPPORTED_SEQUENCE_AXIS_LAYERS: dict[str, str] = {
         "Inkling also positions via an additive relative-logits bias that flash_attn_func cannot take, so "
         "no Ulysses wrapper is possible. Inkling does not support CP — use EP (optionally + ETP) instead.",
     ),
-    **dict.fromkeys(
-        (
-            "Inkling2ShortConvolution",
-            "Inkling2DynamicShortConvolution",
-            "Inkling2LoopShortConvolution",
-            "Inkling2LoopDynamicShortConvolution",
-        ),
-        _sequence_axis_detail(
-            "this depthwise causal Conv1d runs (Inkling 2 applies it to the projected K/V inside attention and "
-            "after each decoder sublayer)",
-            "Inkling 2 also adds a relative-logits bias and a sink to every attention call, which flash_attn_func "
-            "cannot take, so no Ulysses wrapper is possible. Inkling 2 does not support CP — use EP.",
-        ),
-    ),
     "BailingMoeV2LinearAttention": _sequence_axis_detail(
         "``Ring-mini-linear-2.0`` runs Lightning Attention-2 (an ``fla`` gated-linear recurrence) in most of its layers",
         "Its file also names the remaining full-attention classes exactly as Ling 2.0 does, so without "
@@ -161,12 +147,13 @@ def reject_unsupported_ulysses_model(model: nn.Module, cp_size: int) -> None:
             f"For VLM models, check text_config.num_key_value_heads."
         ) from e
 
-    for label, num_heads in (("Q", num_q_heads), ("KV", num_kv_heads)):
-        if num_heads % cp_size != 0:
-            raise CPConfigError(
-                f"{label} heads ({num_heads}) must be divisible by context_parallel_size ({cp_size}). Choose a "
-                f"context_parallel_size that divides {num_heads} evenly."
-            )
+    if getattr(wrapper_cls, "REQUIRES_HEAD_DIVISIBILITY", True):
+        for label, num_heads in (("Q", num_q_heads), ("KV", num_kv_heads)):
+            if num_heads % cp_size != 0:
+                raise CPConfigError(
+                    f"{label} heads ({num_heads}) must be divisible by context_parallel_size ({cp_size}). Choose a "
+                    f"context_parallel_size that divides {num_heads} evenly."
+                )
 
     logger.info(
         f"✓ Model validated for Ulysses CP: "

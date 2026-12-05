@@ -15,7 +15,12 @@ import torch.nn as nn
 from accelerate.utils import is_peft_model
 
 from halo.distributed.context_parallel.config import CPConfig, CPConfigError
-from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP
+from halo.distributed.context_parallel.families import (
+    ULYSSES_ATTENTION_MAP,
+    ULYSSES_AUX_LAYERS_MAP,
+    ULYSSES_GATED_DELTA_MAP,
+)
+from halo.distributed.context_parallel.inkling2_cp import attach_inkling2_cp_context
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, split_sequence_for_cp
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
@@ -219,6 +224,14 @@ class UlyssesModel(nn.Module):
                 torch.arange(seq_len, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
             )
         local_position_ids = split_sequence_for_cp(position_ids, self.cp_config)
+        attach_inkling2_cp_context(
+            local_position_ids,
+            cp_rank=self.cp_config.cp_rank,
+            cp_size=self.cp_config.cp_size,
+            cp_group=self.cp_config.process_group,
+            full_position_ids=position_ids,
+            full_attention_mask=attention_mask,
+        )
         return local_input_ids, local_attention_mask, local_position_ids
 
     def _backbone_attention_mask(self, attention_mask: torch.Tensor | None, kwargs: dict) -> torch.Tensor | None:
@@ -322,7 +335,12 @@ def apply_ulysses_attention(model: nn.Module, cp_group: dist.ProcessGroup, cp_si
         return wrapper
 
     patched = len(
-        swap_registered_modules(model, ULYSSES_ATTENTION_MAP | ULYSSES_GATED_DELTA_MAP, build, descend_into_match=True)
+        swap_registered_modules(
+            model,
+            ULYSSES_ATTENTION_MAP | ULYSSES_GATED_DELTA_MAP | ULYSSES_AUX_LAYERS_MAP,
+            build,
+            descend_into_match=True,
+        )
     )
 
     if patched == 0:
