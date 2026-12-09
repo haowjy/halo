@@ -4,7 +4,8 @@ Starts the Transformers rollout server on GPU 1, logs 5-second nvidia-smi teleme
 `<output_dir>/gpu_telemetry.csv`, runs a zero-GPU-utilization hang watchdog, launches
 `recipes.writing_assistant.train` on GPU 0 with `DIST_NCCL_TIMEOUT_MINUTES=105` and
 `HALO_DATASET_NUM_PROC=1`, tears everything down cleanly in `finally`, and optionally
-verifies the saved PEFT adapter loads with non-zero LoRA weights and finite logits.
+verifies the saved PEFT adapter loads through the rollout server with non-zero LoRA weights and
+finite logits.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import yaml
 DEFAULT_CONFIG = Path("recipes/writing_assistant/grpo-inkling2-mini.yaml")
 DEFAULT_TELEMETRY_INTERVAL_S = 5.0
 DEFAULT_ZERO_GPU_KILL_SECONDS = 360
+DEFAULT_STARTUP_GRACE_S = 1800
 DEFAULT_HEALTH_TIMEOUT_S = 900.0
 LOW_UTIL_THRESHOLD_PCT = 2.0
 NVIDIA_SMI_QUERY = "index,utilization.gpu,memory.used,memory.total,power.draw"
@@ -134,11 +136,13 @@ class _GpuTelemetryAndWatchdog:
         *,
         interval_s: float = DEFAULT_TELEMETRY_INTERVAL_S,
         zero_gpu_kill_seconds: float = DEFAULT_ZERO_GPU_KILL_SECONDS,
+        startup_grace_s: float = DEFAULT_STARTUP_GRACE_S,
         low_util_threshold_pct: float = LOW_UTIL_THRESHOLD_PCT,
     ) -> None:
         self._csv_path = csv_path
         self._interval_s = interval_s
         self._zero_gpu_kill_seconds = zero_gpu_kill_seconds
+        self._startup_grace_s = startup_grace_s
         self._low_util_threshold_pct = low_util_threshold_pct
         self._stop = threading.Event()
         self.watchdog_armed = threading.Event()
@@ -156,6 +160,8 @@ class _GpuTelemetryAndWatchdog:
     def _run(self) -> None:
         write_header = not self._csv_path.exists() or self._csv_path.stat().st_size == 0
         idle_since: float | None = None
+        # Model loading and dataset mapping run no kernels, so the short limit applies only once a GPU has worked.
+        seen_busy = False
         with self._csv_path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             if write_header:
@@ -180,17 +186,23 @@ class _GpuTelemetryAndWatchdog:
                     handle.flush()
                 if self._zero_gpu_kill_seconds > 0 and self.watchdog_armed.is_set() and rows:
                     if all(util < self._low_util_threshold_pct for _, util, _, _, _ in rows):
+                        limit = (
+                            self._zero_gpu_kill_seconds
+                            if seen_busy
+                            else max(self._zero_gpu_kill_seconds, self._startup_grace_s)
+                        )
                         if idle_since is None:
                             idle_since = now_mono
-                        elif now_mono - idle_since >= self._zero_gpu_kill_seconds:
+                        elif now_mono - idle_since >= limit:
                             print(  # noqa: T201
                                 f"[run_hf_job] WATCHDOG: all {len(rows)} GPUs stayed < {self._low_util_threshold_pct}%"
-                                f" utilization for {now_mono - idle_since:.0f}s (limit {self._zero_gpu_kill_seconds:.0f}s).",
+                                f" utilization for {now_mono - idle_since:.0f}s (limit {limit:.0f}s).",
                                 flush=True,
                             )
                             self.watchdog_triggered.set()
                             return
                     else:
+                        seen_busy = True
                         idle_since = None
                 self._stop.wait(self._interval_s)
 
@@ -213,30 +225,26 @@ def find_latest_adapter_dir(output_dir: Path) -> Path:
 
 
 def verify_adapter(base_model: str, adapter_dir: Path, *, device: str = "auto") -> dict[str, Any]:
-    """Load the saved PEFT adapter, verify non-zero LoRA weights, and run a clean forward pass."""
+    """Load the saved adapter the way the rollout server does, check non-zero LoRA weights and finite logits."""
     import torch  # noqa: PLC0415 - heavy runtime import
-    from peft import PeftModel  # noqa: PLC0415
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
 
-    target_device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    dtype = torch.bfloat16 if target_device.startswith("cuda") else torch.float32
-    print(f"[run_hf_job] Verifying adapter {adapter_dir} on {base_model} ({target_device})", flush=True)  # noqa: T201
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model,
-        torch_dtype=dtype,
-        device_map=target_device if target_device.startswith("cuda") else None,
-        trust_remote_code=True,
+    from scripts.inference.transformers_rollout_server import (  # noqa: PLC0415
+        LoadAdapterRequest,
+        ServerSettings,
+        load_server,
     )
-    if not target_device.startswith("cuda"):
-        model = model.to(target_device)
-    peft_model = PeftModel.from_pretrained(model, str(adapter_dir))
-    peft_model.eval()
+
+    print(f"[run_hf_job] Verifying adapter {adapter_dir} on {base_model} ({device})", flush=True)  # noqa: T201
+    # Inkling-2-Mini is an image-text-to-text model with Halo patches: the server picks the loader and resolves
+    # the adapter layout, so this checks the same path rollouts and evals load the adapter through.
+    server = load_server(ServerSettings(model=base_model, device=device))
+    server.load_adapter(LoadAdapterRequest(lora_name="verify", lora_path=str(adapter_dir)))
+    model = server.base
 
     lora_b_count = 0
     nonzero_lora_b = 0
     max_lora_b_norm = 0.0
-    for name, param in peft_model.named_parameters():
+    for name, param in model.named_parameters():
         if "lora_B" in name:
             lora_b_count += 1
             norm = float(param.detach().float().norm().item())
@@ -248,15 +256,14 @@ def verify_adapter(base_model: str, adapter_dir: Path, *, device: str = "auto") 
     if nonzero_lora_b == 0:
         raise RuntimeError(f"All {lora_b_count} lora_B parameters in {adapter_dir} are zero (untrained checkpoint)")
 
-    inputs = tokenizer("The ferry arrived at dawn.", return_tensors="pt")
-    inputs = {k: v.to(target_device) for k, v in inputs.items()}
+    inputs = server.tokenizer("The ferry arrived at dawn.", return_tensors="pt").to(model.device)
     with torch.no_grad():
-        logits = peft_model(**inputs).logits
+        logits = model(**inputs).logits
     if not bool(torch.isfinite(logits).all().item()):
         raise RuntimeError(f"Forward pass with adapter {adapter_dir} produced non-finite logits")
     summary = {
         "adapter_dir": str(adapter_dir),
-        "device": target_device,
+        "device": str(model.device),
         "lora_b_tensors": lora_b_count,
         "nonzero_lora_b_tensors": nonzero_lora_b,
         "max_lora_b_norm": max_lora_b_norm,
@@ -292,6 +299,7 @@ def run_job(args: argparse.Namespace) -> int:
         telemetry_csv_path,
         interval_s=args.telemetry_interval_s,
         zero_gpu_kill_seconds=args.zero_gpu_kill_seconds,
+        startup_grace_s=args.startup_grace_s,
     )
     server_proc: subprocess.Popen[Any] | None = None
     trainer_proc: subprocess.Popen[Any] | None = None
@@ -348,7 +356,6 @@ def run_job(args: argparse.Namespace) -> int:
                 stderr=subprocess.STDOUT,
             )
             _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
-            telemetry.watchdog_armed.set()
 
             print(f"[run_hf_job] Starting trainer on GPU {args.trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
             with trainer_log_path.open("wb") as trainer_log_handle:
@@ -358,6 +365,7 @@ def run_job(args: argparse.Namespace) -> int:
                     stdout=trainer_log_handle,
                     stderr=subprocess.STDOUT,
                 )
+                telemetry.watchdog_armed.set()
                 while True:
                     rc_poll = trainer_proc.poll()
                     if rc_poll is not None:
@@ -420,7 +428,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--zero-gpu-kill-seconds",
         type=float,
         default=float(os.environ.get("ZERO_GPU_KILL_SECONDS", DEFAULT_ZERO_GPU_KILL_SECONDS)),
-        help="Kill job if all GPUs stay < 2%% util for this many seconds after server ready (0 disables).",
+        help="Kill job if all GPUs stay < 2%% util for this many seconds once training has used a GPU (0 disables).",
+    )
+    parser.add_argument(
+        "--startup-grace-s",
+        type=float,
+        default=DEFAULT_STARTUP_GRACE_S,
+        help="Idle limit after the trainer starts and before any GPU has worked (model load, dataset mapping).",
     )
     parser.add_argument(
         "--verify-adapter",
