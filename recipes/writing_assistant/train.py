@@ -2,7 +2,12 @@
 
 import json
 import math
+import os
 from pathlib import Path
+
+# Avoid datasets.map forking after CUDA init on multi-core hosts (grpo/environmental.py has no
+# dataset_num_proc YAML field and reads HALO_DATASET_NUM_PROC at import time).
+os.environ.setdefault("HALO_DATASET_NUM_PROC", "1")
 
 from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
 

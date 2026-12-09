@@ -10,7 +10,7 @@ from typing import Any
 
 from writing_assistant.episode import CallRecord, Episode
 from writing_assistant.episode.model import norm_path
-from writing_assistant.gm.prompt_rewrite import author_seat_brief, meld_rejection_message
+from writing_assistant.makers.prompt_rewrite import author_seat_brief, meld_rejection_message
 from writing_assistant.suites import SUBJECT
 
 from halo.inference.openai_client import chat_completion
@@ -90,14 +90,18 @@ def author_excluded_paths(task_payload: Mapping[str, Any]) -> frozenset[str]:
 def _priority_paths(task_payload: Mapping[str, Any]) -> list[str]:
     """Paths to include first in the frozen prefix so long worlds don't drop the target file."""
     priority: list[str] = []
-    if isinstance(task_payload.get("save_to"), str) and task_payload["save_to"]:
-        priority.append(_norm_safe(task_payload["save_to"]))
     pen_scope = task_payload.get("pen_scope")
     if isinstance(pen_scope, Mapping) and isinstance(pen_scope.get("path"), str) and pen_scope["path"]:
         priority.append(_norm_safe(pen_scope["path"]))
     seed = task_payload.get("seed")
-    if isinstance(seed, Mapping) and isinstance(seed.get("target"), str) and seed["target"]:
-        priority.append(_norm_safe(seed["target"]))
+    if isinstance(seed, Mapping):
+        bind = seed.get("bind")
+        if isinstance(bind, Mapping):
+            target_paths = bind.get("target_paths")
+            if isinstance(target_paths, (list, tuple)):
+                for path in target_paths:
+                    if isinstance(path, str) and path:
+                        priority.append(_norm_safe(path))
     requires = task_payload.get("requires")
     if isinstance(requires, (list, tuple)):
         for path in requires:
@@ -232,7 +236,11 @@ def _format_updated_files(
             block = f"### Deleted file: {path}"
         elif before is None:
             header = f"### New file: {path}\n"
-            body = content if len(header) + len(content) <= remaining else _head_tail_excerpt(content, remaining - len(header))
+            body = (
+                content
+                if len(header) + len(content) <= remaining
+                else _head_tail_excerpt(content, remaining - len(header))
+            )
             block = header + body
         else:
             header = f"### Updated file: {path}\n"

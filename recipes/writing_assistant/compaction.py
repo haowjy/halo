@@ -1,7 +1,9 @@
 """Keep a bounded memory of earlier actor-visible turns without changing sampled turns."""
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Any
 
 from halo.environments.episodes.messages import Message, engine_view
 
@@ -19,6 +21,12 @@ def message_tokens(message: Message) -> int:
     if message.tool_calls:
         body += json.dumps(message.tool_calls, ensure_ascii=False)
     return (len(body) + 3) // 4 + 4
+
+
+def schema_tokens(tool_schemas: Sequence[Mapping[str, Any]]) -> int:
+    if not tool_schemas:
+        return 0
+    return (len(json.dumps(tool_schemas, ensure_ascii=False)) + 3) // 4 + 4
 
 
 def _beats(message: Message) -> list[str]:
@@ -49,7 +57,7 @@ def _beats(message: Message) -> list[str]:
             except ValueError:
                 continue
             if isinstance(args, dict) and args.get("text"):
-                beats.append(f"- assistant (message {args.get('actors', [])}): {str(args['text'])[:200]}")
+                beats.append(f"- assistant (message {args.get('to', [])}): {str(args['text'])[:200]}")
     return beats
 
 
@@ -120,21 +128,23 @@ class Compaction:
         *,
         next_index: int,
         carry_reasoning: bool,
+        tool_schemas: Sequence[Mapping[str, Any]] = (),
     ) -> Plan | None:
         if not history:
             return None
         visible = engine_view([message for _, message in history], carry_reasoning)
         sizes = list(map(message_tokens, visible))
         brief_tokens = message_tokens(Message.system(brief))
+        tools_tokens = schema_tokens(tool_schemas)
         summary_tokens = message_tokens(Message.user(_HEADER + (prior.content if prior else "")))
-        current_prompt_tokens = brief_tokens + sum(sizes) + (summary_tokens if prior else 0)
+        current_prompt_tokens = brief_tokens + tools_tokens + sum(sizes) + (summary_tokens if prior else 0)
         if current_prompt_tokens <= self.prompt_tokens:
             return None
 
         # Reserve at most a quarter of the prompt for memory, leaving room for both memory and recent turns.
-        room = self.prompt_tokens - brief_tokens - message_tokens(Message.user(_HEADER))
+        room = self.prompt_tokens - brief_tokens - tools_tokens - message_tokens(Message.user(_HEADER))
         if room < 0:
-            raise ValueError(f"{actor}: the actor brief leaves no room for compaction.")
+            raise ValueError(f"{actor}: the actor brief and tool schemas leave no room for compaction.")
         memory_tokens = min(1024, room // 4)
         recent_limit = min(self.keep_recent_tokens, room - memory_tokens)
         used = 0

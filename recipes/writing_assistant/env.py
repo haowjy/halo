@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -105,6 +106,8 @@ class _Situation:
     repetition: dict[str, int | float] | None = None
     meld: dict[str, Any] | None = None
     live_author: LiveAuthorSession | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    live_author_wall_s: float = 0.0
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -272,7 +275,7 @@ def _check_deterministic_checks(
             passed += 1
     for needle in _as_str_list(checks.get("must_not_contain")):
         total += 1
-        if needle.casefold() not in all_deliverable:
+        if needle.casefold() not in contain_target:
             passed += 1
     for path in _as_str_list(checks.get("must_not_read")):
         total += 1
@@ -388,6 +391,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         live_author_meld_best_of: int = 2,
         live_author_temperature: float = 0.55,
         live_author_retry_temperature: float = 0.4,
+        world_gate_min_words: int | None = None,
         **kwargs,
     ):
         super().__init__(max_observation_chars=max_observation_chars, **kwargs)
@@ -438,6 +442,9 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         self._live_author_meld_best_of = live_author_meld_best_of
         self._live_author_temperature = float(live_author_temperature)
         self._live_author_retry_temperature = float(live_author_retry_temperature)
+        if world_gate_min_words is not None:
+            require_int(owner, ge=1, world_gate_min_words=world_gate_min_words)
+        self._world_gate_min_words = world_gate_min_words
         if compaction_mode not in ("policy", "deterministic"):
             raise ValueError(f"compaction_mode must be 'policy' or 'deterministic', got {compaction_mode!r}")
         self._compaction_mode = compaction_mode
@@ -527,6 +534,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             history,
             next_index=len(trajectory.messages) + 1,
             carry_reasoning=self.carry_reasoning,
+            tool_schemas=state.schemas,
         )
         if planned is None:
             return
@@ -758,11 +766,14 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 state.current_event = len(episode.events)
                 return _Delivery(role="user", content=text, actor=actor, brief=episode.state["system_prompts"][actor])
             if episode.actors[actor] == LIVE_AUTHOR_CAST and state.live_author is not None:
+                t0 = time.monotonic()
                 try:
                     reply = await state.live_author.reply(episode, text)
                 except Exception as exc:
                     episode.fail(f"{actor}: {exc}")
                     return None
+                finally:
+                    state.live_author_wall_s += time.monotonic() - t0
                 continue
             session = self._counterpart.open(episode, actor, _COUNTERPART)
             await self._counterpart.turn(session, text)
@@ -845,13 +856,27 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             ]
             start_texts.extend(episode.state["system_prompts"].values())
             start_texts.append(episode.state["task"]["payload"]["request"])
-            gate = world_gate(episode, start_texts=start_texts, finished=complete)
+            gate_kwargs: dict[str, Any] = {
+                "start_texts": start_texts,
+                "finished": complete,
+                "depth": episode.meta.get("init_depth", "rich"),
+                "initial_files": state.starting_files,
+            }
+            if self._world_gate_min_words is not None:
+                gate_kwargs["min_words"] = self._world_gate_min_words
+            gate = world_gate(episode, **gate_kwargs)
             required = gate["passed"]
             gate_metrics = {"episode/world_gate_passed": float(required)} | {
                 f"outcome/world_gate_{name}": float(passed) for name, passed in gate["checks"].items()
             }
         elif kind == "rebuild_kb":
-            required = rebuild_kb_delivered(episode)
+            if state.live_author is not None and conv["ended"] == state.live_author.actor:
+                required = episode.status not in {"failed", "truncated"} and (
+                    not any(p.startswith("manuscript/") for p in writes_map)
+                    and any(len((text or "").split()) >= 25 for text in writes_map.values())
+                )
+            else:
+                required = rebuild_kb_delivered(episode)
         success = (required if kind == "build_world" else complete and output and required) and pen_scope_ok and det_ok
         meld_metrics = {}
         meld_penalty = 0.0
@@ -889,6 +914,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/repetition_loops": float(repetition["loop_count"]),
             "episode/repetition_severity": repetition["severity"],
             "episode/compactions": float(state.compactions),
+            "episode/wall_s": max(0.0, time.monotonic() - state.started_at),
+            "episode/live_author_wall_s": state.live_author_wall_s,
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
@@ -930,11 +957,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         episode = state.episode
         task = episode.state["task"]
         request_checks = {_REQUEST_MET: task["payload"][_REQUEST_MET]} if _REQUEST_MET in state.active_judges else {}
-        ref_notes = (
-            {"reference_notes": notes}
-            if (notes := task["payload"].get("reference_notes"))
-            else {}
-        )
+        ref_notes = {"reference_notes": notes} if (notes := task["payload"].get("reference_notes")) else {}
         secret_ref = {"secret": secret} if (secret := task["payload"].get("secret")) else {}
         return {
             "kind": task["kind"],

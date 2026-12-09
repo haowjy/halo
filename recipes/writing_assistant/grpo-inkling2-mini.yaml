@@ -158,7 +158,8 @@ train_on_sampled_tokens: true
 rollout_max_episode_tokens: 24576
 rollout_max_tokens: 4096
 # Size for about 4.9 output tokens/s per stream on one H200.
-# Launch with DIST_NCCL_TIMEOUT_MINUTES=105 so the watchdog allows 15 min for cancellation.
+# Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
+# HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
 request_timeout: 1800
 episode_timeout: 5400
 rollout_reasoning_end_token: "<|end_message|>"

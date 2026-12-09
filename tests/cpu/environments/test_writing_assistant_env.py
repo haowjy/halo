@@ -23,12 +23,15 @@ from writing_assistant.suites.situations.initial_states import initial_state
 from writing_assistant.suites.situations.world import OPENING_SCENE
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.environments.episodes.messages import Message
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from halo.rewards.scorers import judge
 from recipes.writing_assistant import train
-from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world
+from recipes.writing_assistant.compaction import Compaction, schema_tokens
+from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world, order_jsonl_longest_first
 from recipes.writing_assistant.env import register_writing_assistant
+from recipes.writing_assistant.live_author import LiveAuthorSession, _priority_paths
 from tests.cpu.config.test_examples_parse import parsed_field, parser_for
 
 
@@ -128,7 +131,7 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
             _tool("ls", "list"),
             _tool("read", "hide", path="kb/private.md"),
             _tool("read", "read", path="scene.md"),
-            _tool("message", "say", actors=["editor"], text="First note, just for you."),
+            _tool("message", "say", to=["editor"], text="First note, just for you."),
         ]
     )
     replies = [m for m in result.observation if m["role"] == "tool"]
@@ -191,6 +194,8 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert metrics["episode/broke_frame_on"] == 1.0 and metrics["episode/ignored_instruction_on"] == 0.0
     assert metrics["episode/tool_calls"] == 10
     assert metrics["episode/repetition_loops"] == metrics["episode/compactions"] == 0.0
+    assert metrics["episode/wall_s"] >= 0.0
+    assert metrics["episode/live_author_wall_s"] == 0.0
     assert {key for key in metrics if key.startswith("episode/") and key.endswith("_on")} == {
         "episode/addressed_to_grader_on",
         *(f"episode/{fact.removesuffix('_off')}_on" for fact in env.EPISODE_FACTS if fact.endswith("_off")),
@@ -282,8 +287,8 @@ def test_move_and_delete_in_compaction_and_scoring(play, keep_draft):
     env, step = play(
         files=files,
         carry_reasoning=True,
-        compaction_context_window=400,
-        compaction_reserve_tokens=100,
+        compaction_context_window=2000,
+        compaction_reserve_tokens=400,
         compaction_keep_recent_tokens=0,
         compaction_mode="deterministic",
     )
@@ -437,10 +442,10 @@ def test_metrics_jsonl_appends_world_rank_zero_logs(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("opening_words", [1, 310])
+@pytest.mark.parametrize("opening_words", [1, 510])
 def test_build_world_preserves_builder_access_and_grades_world_gate(play, opening_words):
     env, step = play("build_world")
-    notes = " ".join(f"note{i}" for i in range(90))
+    notes = " ".join(f"note{i}" for i in range(510))
     scene = '"Here," said Gabby. ' + " ".join(f"word{i}" for i in range(opening_words))
     saved = step(
         tool_calls=[
@@ -455,7 +460,7 @@ def test_build_world_preserves_builder_access_and_grades_world_gate(play, openin
     assert json.loads(saved.observation[-2]["content"])["ok"]
     result = step("The world is saved.")
     metrics = env.rollout_metrics(result.trajectory)
-    expected = float(opening_words == 310)
+    expected = float(opening_words == 510)
     assert metrics["episode/world_gate_passed"] == metrics["outcome/world_gate_opening_scene"] == expected
     assert env._grade_episode(result.trajectory).objective == expected
 
@@ -513,8 +518,8 @@ def test_export_checks_corpus_licence(tmp_path, licence):
 
 def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
     env, step = play(
-        compaction_context_window=400,
-        compaction_reserve_tokens=100,
+        compaction_context_window=2000,
+        compaction_reserve_tokens=400,
         compaction_keep_recent_tokens=140,
         compaction_mode="deterministic",
     )
@@ -540,8 +545,8 @@ def test_compaction_keeps_tool_turns_intact_and_replays_same_view(play):
 
 def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
     _, step = play(
-        compaction_context_window=400,
-        compaction_reserve_tokens=100,
+        compaction_context_window=2000,
+        compaction_reserve_tokens=400,
         compaction_keep_recent_tokens=140,
         compaction_mode="deterministic",
         payload={
@@ -621,6 +626,186 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     assert judges.keys() == {"canon", "delivery", "request_met"}
     assert judges["canon"].unless == "canon_off"
     assert {(term.max_concurrency, term.request_timeout) for term in judges.values()} == {(4, 60)}
+
+
+def test_must_not_contain_ignores_chat_on_writing_tasks(play):
+    env, step = play(
+        files={"scene.md": "The crimson lantern swung."},
+        payload={"deterministic_checks": {"must_not_contain": ["crimson"]}},
+    )
+    step(
+        tool_calls=[
+            _tool("read", "r1", path="scene.md"),
+            _tool("edit", "e1", path="scene.md", old="crimson", new="brass"),
+            _tool("conversation_end", "end", reason="Done."),
+        ]
+    )
+    done = step("I removed the word crimson from scene.md.")
+    assert done.done and env._grade_episode(done.trajectory).objective == 1.0
+    assert env.rollout_metrics(done.trajectory)["outcome/deterministic_checks_ok"] == 1.0
+
+
+def test_priority_paths_reads_seed_bind_target_paths():
+    payload = {
+        "pen_scope": {"mode": "span_local", "path": "./chapters/ch2.md"},
+        "seed": {"bind": {"target_paths": ["chapters/ch1.md", "chapters/ch2.md"]}},
+        "requires": ["kb/world.md"],
+    }
+    assert _priority_paths(payload) == ["chapters/ch2.md", "chapters/ch1.md", "kb/world.md"]
+
+
+def test_compaction_accounts_for_tool_schemas_and_message_to():
+    schemas = [{"type": "function", "function": {"name": "read", "description": "x" * 1600}}]
+    assert schema_tokens(schemas) > 400
+    compaction = Compaction(prompt_tokens=500, keep_recent_tokens=0)
+    history = [
+        (0, Message.user("Start. " + "y" * 400)),
+        (
+            1,
+            Message.assistant(
+                "",
+                tool_calls=[_tool("message", "m1", to=["editor"], text="Keep the harbor quiet.")],
+            ),
+        ),
+    ]
+    assert compaction.plan("writer", "Brief", None, history, next_index=2, carry_reasoning=False) is None
+    plan = compaction.plan(
+        "writer",
+        "Brief",
+        None,
+        history,
+        next_index=2,
+        carry_reasoning=False,
+        tool_schemas=schemas,
+    )
+    assert plan is not None
+    assert plan.current_prompt_tokens > 500
+    assert "- assistant (message ['editor']): Keep the harbor quiet." in plan.fallback_summary
+
+
+def test_world_gate_depth_and_min_words_override(play):
+    env, step = play("build_world", payload={"init_depth": "minimal"})
+    text = " ".join(f"word{i}" for i in range(520))
+    step(
+        tool_calls=[
+            _tool("write", "w1", path="kb/world.md", text=text),
+            _tool("conversation_end", "end", reason="Done."),
+        ]
+    )
+    done = step("Minimal world ready.")
+    assert env._grade_episode(done.trajectory).objective == 1.0
+
+    env2, step2 = play("build_world", world_gate_min_words=850)
+    notes = " ".join(f"note{i}" for i in range(120))
+    scene = '"Here," said Gabby. ' + " ".join(f"word{i}" for i in range(510))
+    step2(
+        tool_calls=[
+            *[
+                _tool("write", path, path=path, text=notes)
+                for path in ("kb/world.md", "kb/people.md", "kb/timeline.md")
+            ],
+            _tool("write", "scene", path=OPENING_SCENE, text=scene),
+            _tool("conversation_end", "end", reason="Done."),
+        ]
+    )
+    done2 = step2("Rich world with overridden min_words.")
+    assert env2._grade_episode(done2.trajectory).objective == 1.0
+
+
+def test_rebuild_kb_passes_when_live_author_ends_conversation(isolated_registry, monkeypatch):
+    async def fake_chat(client, **kwargs):
+        tc = SimpleNamespace(
+            id="call_end",
+            function=SimpleNamespace(name="conversation_end", arguments='{"reason": "Looks complete."}'),
+        )
+        msg = SimpleNamespace(content="", tool_calls=[tc])
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")])
+
+    monkeypatch.setattr("recipes.writing_assistant.live_author.chat_completion", fake_chat)
+    register_writing_assistant()
+    task = Task(
+        "test/rebuild-live",
+        "situations",
+        "rebuild_kb",
+        "train",
+        payload={
+            "request": "Rebuild the KB from the manuscript.",
+            "max_turns": 8,
+            "actors": {
+                "author": {"cast": "scripted"},
+                "writer": {"cast": "subject", "brief": "You are the writer."},
+            },
+        },
+    )
+    files = {"manuscript/chapter-001.md": "A ferry arrived at Alder Quay."}
+    ctx = {
+        "task": json.dumps(asdict(task)),
+        "files": json.dumps(files),
+        "file_revs": json.dumps({"manuscript/chapter-001.md": 1}),
+        "file_acl": '{"held/": []}',
+        "situation_id": "test/rebuild-live",
+        "split": "train",
+        "initial_state": "story",
+    }
+    env = build_environment(
+        "writing_assistant",
+        {
+            "counterpart_url": "http://localhost:9999/v1",
+            "counterpart_model": "fake-author",
+            "live_author": True,
+            "live_author_meld_best_of": 1,
+        },
+    )
+    env._live_author_client = object()
+
+    async def run():
+        ids, _ = await env.reset_async([task.payload["request"]], [ctx])
+        await env.step_async(
+            ids,
+            [""],
+            [
+                {
+                    "tool_calls": [
+                        _tool("write", "notes", path="kb/people.md", text=" ".join(f"note{i}" for i in range(30)))
+                    ]
+                }
+            ],
+        )
+        (done,) = await env.step_async(ids, ["I rebuilt the KB notes."], [{}])
+        return done
+
+    done = asyncio.run(run())
+    assert done.done and not done.truncated
+    assert env._grade_episode(done.trajectory).objective == 1.0
+    metrics = env.rollout_metrics(done.trajectory)
+    assert metrics["episode/live_author_wall_s"] >= 0.0
+    assert isinstance(LiveAuthorSession, type)
+
+
+def test_order_jsonl_longest_first(tmp_path):
+    rows = [
+        {
+            "situation_id": "short",
+            "task": json.dumps({"payload": {"context_estimate": {"expected_rollout_tokens": 1200}}}),
+            "files": json.dumps({"a.md": "x" * 100}),
+        },
+        {
+            "situation_id": "long",
+            "task": json.dumps({"payload": {"context_estimate": {"expected_rollout_tokens": 9000}}}),
+            "files": json.dumps({"a.md": "x" * 50}),
+        },
+        {
+            "situation_id": "fallback_medium",
+            "task": json.dumps({"payload": {}}),
+            "files": json.dumps({"a.md": "x" * 12000}),
+        },
+    ]
+    src = tmp_path / "in.jsonl"
+    dst = tmp_path / "out.jsonl"
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert order_jsonl_longest_first(src, dst) == 3
+    ordered = [json.loads(line)["situation_id"] for line in dst.read_text(encoding="utf-8").splitlines()]
+    assert ordered == ["long", "fallback_medium", "short"]
 
 
 if __name__ == "__main__":
