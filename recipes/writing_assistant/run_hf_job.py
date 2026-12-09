@@ -116,13 +116,15 @@ def _query_nvidia_smi() -> list[tuple[str, float, str, str, str]]:
         return []
     rows: list[tuple[str, float, str, str, str]] = []
     for raw in proc.stdout.splitlines():
+        if not raw.strip():
+            continue
         parts = [part.strip() for part in raw.split(",")]
         if len(parts) != 5:
-            continue
+            return []
         try:
             util = float(parts[1])
         except ValueError:
-            continue
+            return []
         rows.append((parts[0], util, parts[2], parts[3], parts[4]))
     return rows
 

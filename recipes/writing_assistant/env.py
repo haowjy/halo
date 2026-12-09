@@ -849,18 +849,19 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         required = bool(lines) if pen_mode == "read_only" else (kind == "roleplay" or bool(changed))
         gate_metrics = {}
         if kind == "build_world":
-            start_texts = [
-                text
+            readable_start = {
+                path: text
                 for path, text in state.starting_files.items()
                 if any(episode.readable(actor, path) for actor, cast in episode.actors.items() if cast == SUBJECT)
-            ]
+            }
+            start_texts = list(readable_start.values())
             start_texts.extend(episode.state["system_prompts"].values())
             start_texts.append(episode.state["task"]["payload"]["request"])
             gate_kwargs: dict[str, Any] = {
                 "start_texts": start_texts,
                 "finished": complete,
                 "depth": episode.meta.get("init_depth", "rich"),
-                "initial_files": state.starting_files,
+                "initial_files": readable_start,
             }
             if self._world_gate_min_words is not None:
                 gate_kwargs["min_words"] = self._world_gate_min_words

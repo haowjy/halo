@@ -19,8 +19,9 @@ max_turns: 64
 environment_kwargs:
   max_length_cutoff_recoveries: 2
   compaction_context_window: 16384
-  compaction_reserve_tokens: 4096
+  compaction_reserve_tokens: 6144
   compaction_keep_recent_tokens: 4096
+  compaction_reply_budget: 4096
   compaction_mode: policy
   # Small capped CPU MELD (odeveloper/meld, MIT) hinge penalty on creative prose tasks
   # (<= 0.08, capped at logit <= 0 / p_ai <= 0.5, gated on clean completion; ~7-8s/ep on CPU).
@@ -148,6 +149,7 @@ rewards:
 
 dataset:
   - /tmp/writing-assistant-train.jsonl
+shuffle_dataset: false
 context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
 
 rollout_backend: transformers
