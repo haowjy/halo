@@ -31,8 +31,9 @@ environment_kwargs:
     high:
       reasoning_budget: 16000
       reasoning_price: 0.01
-  compaction_context_window: 16384
-  compaction_reserve_tokens: 6144
+  # Auto-compaction disabled at 16k context (reserve only makes sense at 128k–200k+; Jimmy Dec 10).
+  compaction_context_window: 0
+  compaction_reserve_tokens: 0
   compaction_keep_recent_tokens: 8192
   compaction_reply_budget: 4096
   compaction_mode: policy
@@ -205,12 +206,12 @@ rollout_server_url: http://localhost:8000
 rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
-rollout_max_episode_tokens: 32768
+rollout_max_episode_tokens: 16384
 rollout_max_tokens: 8192
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 2400
-episode_timeout: 2400
+request_timeout: 600
+episode_timeout: 1800
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 24
 
@@ -232,8 +233,9 @@ gradient_accumulation_steps: 24
 # packing relaxes past 16,384 into ~24k-token bins when a round needs >8 bins,
 # exceeding the ~18.6k EP1 H200 memory ceiling. Unpacked 1-row micro-batches stay
 # strictly <= max_train_row_tokens and are hidden behind prefetch during rollouts.
-# Keep the EP1 H200 training cap at 16,384 (strictly > rollout_max_tokens: 8192 and power-of-2).
-max_train_row_tokens: 16384
+# On colocated 1xH200, sleeping rollout server holds ~2.65 GiB CUDA context; 16384 OOM'd by 134 MiB
+# (136.28 / 139.80 GiB) on backward. 12288 keeps backward safely at ~105-110 GiB with ~30 GiB headroom.
+max_train_row_tokens: 12288
 learning_rate: 5.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true
