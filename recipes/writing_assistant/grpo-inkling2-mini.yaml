@@ -200,4 +200,4 @@ log_phase_times: true
 enable_efficiency_metrics: true
 save_completions: true
 num_completions_to_print: 4
-report_to: none
+report_to: wandb
