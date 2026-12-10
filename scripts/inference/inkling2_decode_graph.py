@@ -66,7 +66,7 @@ class DecodeAdapter:
 
 
 class _Bucket:
-    def __init__(self, model, cache: StaticDecodeCache, size: int, cpu_backend):
+    def __init__(self, model, cache: StaticDecodeCache, size: int, cpu_backend, *, pool=None):
         self.cache = cache.bucket(size)
         self.ids = cache.cache_position.new_zeros((size, 1))
         self.positions = torch.zeros_like(self.ids)
@@ -93,7 +93,7 @@ class _Bucket:
                     forward()
                     forward()
                 torch.cuda.current_stream().wait_stream(stream)
-                with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
+                with torch.cuda.graph(self.graph, pool=pool, stream=stream, capture_error_mode="thread_local"):
                     self.logits = forward()
         else:
             # Record the CPU ATen calls once as on CUDA, bypassing Python graph breaks in the model.
@@ -105,6 +105,10 @@ class _Bucket:
         self.ids[:active].copy_(ids)
         self.positions[:active].copy_(positions)
         self.left_pads[:active].copy_(left_pads)
+        if active < self.ids.size(0):
+            self.ids[active:].zero_()
+            self.positions[active:].zero_()
+            self.left_pads[active:].zero_()
         if self.graph is None:
             return self.forward()[:active]
         self.graph.replay()
@@ -118,15 +122,22 @@ class BucketedDecode:
         self.cache = StaticDecodeCache.from_prefill(prefilled_cache, max(buckets), capacity)
         config = model.config.get_text_config(decoder=True)
         attention, experts = config._attn_implementation, config._experts_implementation
-        self.buckets = {}
+        ordered = sorted(buckets)
+        pool = None
+        if self.cache.cache_position.is_cuda:
+            with torch.cuda.device(self.cache.cache_position.device):
+                pool = torch.cuda.graph_pool_handle()
+        captured: dict[int, _Bucket] = {}
         try:
             # Flex prefill stays on its usual path. Cached decode already uses eager attention.
             config._attn_implementation = "eager"
-            for size in buckets:
+            # Capture largest bucket first into one shared CUDA graph pool so scratch allocations are reused.
+            for size in reversed(ordered):
                 config._experts_implementation = experts_for_bucket(size)
-                self.buckets[size] = _Bucket(model, self.cache, size, cpu_backend)
+                captured[size] = _Bucket(model, self.cache, size, cpu_backend, pool=pool)
         finally:
             config._attn_implementation, config._experts_implementation = attention, experts
+        self.buckets = {size: captured[size] for size in ordered}
 
     def __call__(self, ids, positions, left_pads, width):
         size = next(size for size in self.buckets if size >= ids.size(0))

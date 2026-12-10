@@ -780,7 +780,16 @@ class AsyncRolloutMixin:
         if self._adapter_sync is not None:
             self._adapter_sync.reset()
         if self._trainer_model_offloaded:
-            self._reload_trainer_model()
+            can_reload = True
+            if self._colocated_rollout_sleep_active and not self._colocated_rollout_asleep:
+                try:
+                    self._post_rollout_power("/sleep", payload={"level": 1})
+                    self._colocated_rollout_asleep = True
+                except Exception as exc:  # teardown must not mask the run's own outcome
+                    logger.warning(f"Error sleeping colocated rollout server during cleanup: {exc}")
+                    can_reload = False
+            if can_reload:
+                self._reload_trainer_model()
 
         self._loop = None
         # Re-arm: a second train() rebuilds the components above and needs a fresh push to the

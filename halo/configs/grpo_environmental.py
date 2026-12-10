@@ -551,6 +551,11 @@ class AsyncRolloutConfig(
         )
         require_int(owner, ge=0, le=65535, rollout_group_port=self.rollout_group_port)
         self._validate_rollout_servers(owner)
+        if self.colocated_rollout_sleep and self.rollout_backend != TRANSFORMERS_BACKEND:
+            raise ValueError(
+                f"{owner}: colocated_rollout_sleep=True is only supported with rollout_backend={TRANSFORMERS_BACKEND!r} "
+                f"(got {self.rollout_backend!r})."
+            )
         if self.colocated_rollout_sleep and self.prefetch_active():
             raise ValueError(
                 f"{owner}: colocated_rollout_sleep=True cannot be combined with prefetch "

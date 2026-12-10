@@ -544,6 +544,12 @@ def run_job(args: argparse.Namespace) -> int:
     ]
     if pad_token:
         server_cmd.extend(["--pad-token", str(pad_token)])
+    if args.compile_decode:
+        server_cmd.append("--compile-decode")
+    if args.compile_decode_buckets:
+        server_cmd.extend(["--compile-decode-buckets", *(str(b) for b in args.compile_decode_buckets)])
+    if args.max_model_len is not None:
+        server_cmd.extend(["--max-model-len", str(args.max_model_len)])
 
     has_output_dir = any(arg == "--output_dir" or arg.startswith("--output_dir=") for arg in args.train_args)
     train_args = list(args.train_args)
@@ -593,6 +599,12 @@ def run_job(args: argparse.Namespace) -> int:
                 stderr=subprocess.STDOUT,
             )
             _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
+            if args.colocated_single_gpu:
+                print(  # noqa: T201
+                    f"[run_hf_job] Sleeping colocated rollout server before starting trainer ({server_base_url}/sleep)",
+                    flush=True,
+                )
+                _post_json(f"{server_base_url}/sleep", {"level": 1}, timeout_s=120.0)
 
             print(f"[run_hf_job] Starting trainer on GPU {trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
             with trainer_log_path.open("ab") as trainer_log_handle:
@@ -684,6 +696,22 @@ def build_parser() -> argparse.ArgumentParser:
         default="batched_mm",
         choices=("auto", "batched_mm"),
         help="Rollout server MoE backend for small cached decode batches (default: batched_mm).",
+    )
+    parser.add_argument(
+        "--compile-decode",
+        action="store_true",
+        help="Enable bucketed CUDA Graph decode capture on the transformers rollout server.",
+    )
+    parser.add_argument(
+        "--compile-decode-buckets",
+        type=int,
+        nargs="+",
+        help="Optional explicit decode batch buckets forwarded to --compile-decode-buckets.",
+    )
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        help="Optional static KV cache / max sequence length forwarded to the rollout server.",
     )
     parser.add_argument("--nccl-timeout-minutes", type=int, default=105)
     parser.add_argument("--health-timeout-s", type=float, default=DEFAULT_HEALTH_TIMEOUT_S)

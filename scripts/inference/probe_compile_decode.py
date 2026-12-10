@@ -81,6 +81,11 @@ def main() -> None:
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=(1, 8, 24))
     parser.add_argument("--prompt-len", type=int, default=24)
     parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        help="Static KV cache capacity for serving-realistic VRAM and timing (defaults to prompt_len + steps).",
+    )
     parser.add_argument("--atol", type=float, help="Set 0 to require exactly equal fp32 logits and log-probs.")
     args = parser.parse_args()
     if min(args.prompt_len, args.steps, *args.batch_sizes) < 1:
@@ -90,7 +95,8 @@ def main() -> None:
         parser.error("CUDA is not available. Use --device cpu to check parity without timings.")
     dtype = _DTYPES[args.dtype]
     atol = args.atol if args.atol is not None else (0.03 if dtype is torch.bfloat16 else 2e-5)
-    capacity = args.prompt_len + args.steps
+    seq_len = args.prompt_len + args.steps
+    capacity = max(args.max_model_len, seq_len) if args.max_model_len is not None else seq_len
     torch.manual_seed(17)
     configure_float32_matmul_precision()
     if args.model:
@@ -102,8 +108,12 @@ def main() -> None:
     config = model.config.get_text_config(decoder=True)
     if not isinstance(config, Inkling2LoopTextConfig):
         parser.error("--model must name an Inkling-2-Mini checkpoint.")
-    # No CPU timing: the CPU backend exercises the static graph and the storage addresses, not GPU speed.
-    experts = "batched_mm" if device.type == "cpu" else config._experts_implementation
+    # Eager MoE uses .nonzero()/torch.where() which breaks CUDA graph capture; batched_mm is static-shape.
+    experts = (
+        "batched_mm"
+        if device.type == "cpu" or config._experts_implementation == "eager"
+        else config._experts_implementation
+    )
     lora = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj.linear"], inference_mode=True)
     peft = get_peft_model(model, lora, adapter_name=ACTIVE_ADAPTER).eval()
     for name in ("v1", "v2"):
@@ -126,11 +136,15 @@ def main() -> None:
     start = perf_counter()
     decode = BucketedDecode(model, example, buckets, capacity, experts_for_bucket=lambda _: experts)
     synchronize()
-    logger.info("warmup: %.3fs, buckets=%s", perf_counter() - start, buckets)
+    logger.info("warmup: %.3fs, buckets=%s, capacity=%d, experts=%s", perf_counter() - start, buckets, capacity, experts)
+    if device.type == "cuda":
+        alloc_gb = torch.cuda.memory_allocated(device) / (1024**3)
+        res_gb = torch.cuda.memory_reserved(device) / (1024**3)
+        logger.info("cuda memory after warmup: allocated=%.2f GiB reserved=%.2f GiB", alloc_gb, res_gb)
 
     for size in args.batch_sizes:
-        ids = torch.randint(min(config.unpadded_vocab_size, 128), (size, capacity), device=device)
-        position = torch.arange(capacity, device=device).expand(size, -1)
+        ids = torch.randint(min(config.unpadded_vocab_size, 128), (size, seq_len), device=device)
+        position = torch.arange(seq_len, device=device).expand(size, -1)
         pads = torch.zeros(size, dtype=torch.long, device=device)
         mask = torch.ones_like(ids)
         for name in (None, "v1", "v2", None):
@@ -157,7 +171,7 @@ def main() -> None:
                 def captured(step, ids=ids, position=position, pads=pads):
                     return decode(ids[:, step : step + 1], position[:, step : step + 1], pads, step)
 
-                first, last = args.prompt_len, capacity
+                first, last = args.prompt_len, seq_len
                 # Compare the same token inputs even if a numerical deviation changes the top prediction.
                 actual = torch.stack([captured(step).clone() for step in range(first, last)])
                 expected = torch.stack([eager(step) for step in range(first, last)])

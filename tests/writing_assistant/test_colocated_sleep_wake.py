@@ -219,18 +219,28 @@ def test_config_validation_rejects_colocated_sleep_with_prefetch() -> None:
     default_cfg = AsyncRolloutConfig()
     assert default_cfg.colocated_rollout_sleep is False
 
+    with pytest.raises(ValueError, match="rollout_backend='transformers'"):
+        AsyncRolloutConfig(colocated_rollout_sleep=True, enable_prefetch=False)
+
+    base_tf = {
+        "rollout_backend": "transformers",
+        "rollout_adapter_sync": True,
+        "rollout_adapter_dir": "/tmp/adapters",
+    }
+
     with pytest.raises(ValueError, match="colocated_rollout_sleep"):
-        AsyncRolloutConfig(colocated_rollout_sleep=True, enable_prefetch=True)
+        AsyncRolloutConfig(colocated_rollout_sleep=True, enable_prefetch=True, **base_tf)
 
     # Implicit prefetch from 2+ rollout servers with enable_prefetch unset is also rejected.
     with pytest.raises(ValueError, match="colocated_rollout_sleep"):
         AsyncRolloutConfig(
             colocated_rollout_sleep=True,
             rollout_server_configs=[{"url": "http://127.0.0.1:8000"}, {"url": "http://127.0.0.1:8001"}],
+            **base_tf,
         )
 
     with pytest.raises(ValueError, match="isr_engine_reference"):
-        AsyncRolloutConfig(colocated_rollout_sleep=True, enable_prefetch=False, isr_engine_reference=True)
+        AsyncRolloutConfig(colocated_rollout_sleep=True, enable_prefetch=False, isr_engine_reference=True, **base_tf)
 
     valid_cfg = AsyncRolloutConfig(
         rollout_backend="transformers",
@@ -389,8 +399,13 @@ def test_run_hf_job_colocated_single_gpu_effective_config_and_verify(tmp_path: P
     assert default_args.trainer_gpu == "0"
     assert default_args.rollout_gpu == "1"
 
-    colocated_args = parser.parse_args(["--colocated-single-gpu"])
+    colocated_args = parser.parse_args(
+        ["--colocated-single-gpu", "--compile-decode", "--compile-decode-buckets", "1", "8", "24", "--max-model-len", "16384"]
+    )
     assert colocated_args.colocated_single_gpu is True
+    assert colocated_args.compile_decode is True
+    assert colocated_args.compile_decode_buckets == [1, 8, 24]
+    assert colocated_args.max_model_len == 16384
 
     base_cfg = {
         "model_name_or_path": "thinkingmachines/Inkling-2-Mini",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import re
@@ -626,6 +627,7 @@ class RolloutServer:
                 self._decoder = None
                 model.to("cpu")
                 if self._home_device.type == "cuda":
+                    gc.collect()
                     with torch.cuda.device(self._home_device):
                         torch.cuda.empty_cache()
                 with self._batch_ready:
@@ -725,8 +727,10 @@ class RolloutServer:
         default_experts = config._experts_implementation
 
         def experts_for_bucket(size: int) -> str:
-            if self.base.device.type == "cpu" or (
-                self.settings.experts_implementation == "batched_mm" and size <= _BATCHED_MM_MAX_TOKENS
+            if (
+                self.base.device.type == "cpu"
+                or self.settings.experts_implementation == "batched_mm"
+                or default_experts == "eager"
             ):
                 return "batched_mm"
             return default_experts
