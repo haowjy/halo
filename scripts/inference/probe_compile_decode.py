@@ -87,6 +87,11 @@ def main() -> None:
         help="Static KV cache capacity for serving-realistic VRAM and timing (defaults to prompt_len + steps).",
     )
     parser.add_argument("--atol", type=float, help="Set 0 to require exactly equal fp32 logits and log-probs.")
+    parser.add_argument(
+        "--no-assert",
+        action="store_true",
+        help="Log parity metrics and timings for all batch sizes without aborting on atol.",
+    )
     args = parser.parse_args()
     if min(args.prompt_len, args.steps, *args.batch_sizes) < 1:
         parser.error("Prompt length, steps and batch sizes must be positive.")
@@ -177,18 +182,20 @@ def main() -> None:
                 # Compare the same token inputs even if a numerical deviation changes the top prediction.
                 actual = torch.stack([captured(step).clone() for step in range(first, last)])
                 expected = torch.stack([eager(step) for step in range(first, last)])
-                logprob_diff = (actual.log_softmax(-1) - expected.log_softmax(-1)).abs().max()
+                logit_diff = (actual - expected).abs()
+                logprob_diff = (actual.log_softmax(-1) - expected.log_softmax(-1)).abs()
+                argmax_eq = actual.argmax(-1) == expected.argmax(-1)
                 logger.info(
-                    "B=%d adapter=%s max |Δlogit|=%.6g max |Δlogprob|=%.6g",
+                    "B=%d adapter=%s step0_max=%.4g max |Δlogit|=%.6g mean=%.4g max |Δlogprob|=%.6g argmax=%d/%d",
                     size,
                     name or "base",
-                    (actual - expected).abs().max().item(),
-                    logprob_diff.item(),
+                    logit_diff[0].max().item(),
+                    logit_diff.max().item(),
+                    logit_diff.mean().item(),
+                    logprob_diff.max().item(),
+                    int(argmax_eq.sum().item()),
+                    argmax_eq.numel(),
                 )
-                torch.testing.assert_close(actual, expected, atol=atol, rtol=0)
-                torch.testing.assert_close(logprob_diff, torch.zeros_like(logprob_diff), atol=atol, rtol=0)
-                torch.testing.assert_close(actual.argmax(-1), expected.argmax(-1), atol=0, rtol=0)
-
                 if device.type == "cuda" and name == "v2":
                     eager_cache = _prefill(model, ids[:, :first])
                     decode.cache.load_rows(capture_cache, 0, first, first)
@@ -210,6 +217,10 @@ def main() -> None:
                         size / captured_time,
                         eager_time / captured_time,
                     )
+                if not args.no_assert:
+                    torch.testing.assert_close(actual, expected, atol=atol, rtol=0)
+                    torch.testing.assert_close(logprob_diff.max(), torch.zeros((), device=device, dtype=logprob_diff.dtype), atol=atol, rtol=0)
+                    torch.testing.assert_close(actual.argmax(-1), expected.argmax(-1), atol=0, rtol=0)
 
 
 if __name__ == "__main__":
