@@ -18,8 +18,8 @@ environment_type: writing_assistant
 max_turns: 24
 environment_kwargs:
   max_length_cutoff_recoveries: 2
-  world_gate_min_words: 800  # DECISIONS #49: lower rich world_gate from 1000 words for Inkling-2-Mini
-  reasoning_effort: medium  # Native env-GRPO effort steer; Inkling chat_template maps "medium" -> 0.7 (vs default 0.9)
+  world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
+  reasoning_effort: random  # Native env-GRPO effort steer; draws low (0.2) / medium (0.7) / high (0.9) once per GRPO group
   compaction_context_window: 16384
   compaction_reserve_tokens: 6144
   compaction_keep_recent_tokens: 4096
