@@ -33,14 +33,17 @@ from transformers import (
 )
 
 from halo.models.attention import inkling2_relative_flex, selection
-from scripts.inference import transformers_rollout_server
+from scripts.inference import inkling2_rollout_cache, transformers_rollout_server
 from scripts.inference.inkling2_rollout_cache import merge_rows
 from scripts.inference.transformers_rollout_server import (
     ChatRequest,
+    DecodeRow,
     Generation,
     LoadAdapterRequest,
+    RolloutSampler,
     RolloutServer,
     ServerSettings,
+    _DecodeState,
     build_app,
     load_server,
     parse_inkling_message,
@@ -517,9 +520,9 @@ def test_load_and_unload_adapter_during_continuous_refill(checkpoint, tmp_path, 
     orig_using_model = rollout._using_model
 
     @contextmanager
-    def pause_after_step_two(name):
+    def pause_after_step_two(name, **kwargs):
         nonlocal steps
-        with orig_using_model(name) as m:
+        with orig_using_model(name, **kwargs) as m:
             yield m
         steps += 1
         if steps == 2:
@@ -638,10 +641,17 @@ def test_continuous_refill_stops_when_other_adapter_is_queued(checkpoint, tmp_pa
     assert prefill_order == [(1, 2), (1, 2), (1, 1)]
 
 
-def test_refill_prefill_failure_isolates_incoming_row_and_caps_refill_to_one(checkpoint, monkeypatch):
+@pytest.mark.parametrize("limit", [1, 2, 4])
+def test_refill_prefill_failure_isolates_incoming_rows(checkpoint, monkeypatch, limit):
     path, _ = checkpoint
     settings = ServerSettings(
-        model=str(path), served_model_name="mini", dtype="float32", device="cpu", max_batch_size=3, batch_wait_ms=10
+        model=str(path),
+        served_model_name="mini",
+        dtype="float32",
+        device="cpu",
+        max_batch_size=3,
+        max_refill_per_step=limit,
+        batch_wait_ms=10,
     )
     rollout = load_server(settings)
     single = RolloutServer(replace(settings, max_batch_size=1), rollout.base, rollout.tokenizer)
@@ -683,7 +693,7 @@ def test_refill_prefill_failure_isolates_incoming_row_and_caps_refill_to_one(che
         live = executor.submit(rollout.chat, live_req)
         try:
             assert decoding.wait(timeout=5)
-            # Queue two waiting rows while 2 slots are open: refill must take at most 1 per decode step.
+            # Queue two waiting rows while two slots are open.
             bad = executor.submit(rollout.chat, bad_req)
             while len(rollout._pending.get("mini", ())) < 1:
                 sleep(0.005)
@@ -696,10 +706,13 @@ def test_refill_prefill_failure_isolates_incoming_row_and_caps_refill_to_one(che
         with pytest.raises(RuntimeError, match="refill prefill OOM"):
             bad.result(timeout=10)
         assert live.result(timeout=10)["choices"][0]["token_ids"] == expected_live
-        assert good.result(timeout=10)["choices"][0]["token_ids"] == expected_good
+        if limit == 1:
+            assert good.result(timeout=10)["choices"][0]["token_ids"] == expected_good
+        else:
+            with pytest.raises(RuntimeError, match="refill prefill OOM"):
+                good.result(timeout=10)
 
-    # Both refill prefills must have batch size 1 (capped at 1 waiting prompt per decode step).
-    assert refill_prefill_shapes == [(1, 2), (1, 1)]
+    assert refill_prefill_shapes == ([(1, 2), (1, 1)] if limit == 1 else [(2, 2)])
 
 
 def test_merge_rows_rejects_mismatched_none_state(checkpoint):
@@ -721,6 +734,26 @@ def test_merge_rows_rejects_mismatched_none_state(checkpoint):
     right.layers[layer_idx].conv_states[state_key] = None
     with pytest.raises(ValueError, match="Mismatched cache state"):
         merge_rows(left, right, width=2)
+
+
+def test_failed_cache_merge_keeps_live_rows(checkpoint, monkeypatch):
+    _, model = checkpoint
+    ids = torch.tensor([[2, 3]])
+    with torch.no_grad():
+        left = model(input_ids=ids, use_cache=True).cache
+        right = model(input_ids=ids, use_cache=True).cache
+    live_shapes = [layer.keys.shape for layer in left.layers]
+    join_kv = inkling2_rollout_cache._join_kv
+
+    def fail_later_layer(keys, added, width):
+        if keys is left.layers[1].keys:
+            raise torch.OutOfMemoryError("refill merge OOM")
+        return join_kv(keys, added, width)
+
+    monkeypatch.setattr(inkling2_rollout_cache, "_join_kv", fail_later_layer)
+    with pytest.raises(torch.OutOfMemoryError, match="refill merge OOM"):
+        merge_rows(left, right, width=2)
+    assert [layer.keys.shape for layer in left.layers] == live_shapes
 
 
 def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
@@ -886,6 +919,191 @@ def test_inkling_loop_rollout_and_adapter_parity(rollout, tmp_path):
         == 404
     )
     assert _echoed_logs(_score(client, "mini", tokens), tokens) == base
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_batched_sampler_matches_rowwise_draws_and_scores(dtype):
+    options = [
+        {"seed": 17},
+        {"seed": 17, "temperature": 0.73, "top_k": 32, "top_p": 0.9, "min_p": 0.02, "repetition_penalty": 1.2},
+        {},
+        {"seed": 19, "temperature": 0.4, "top_p": 0.8},
+        {"temperature": 0, "repetition_penalty": 2.0},
+    ]
+    scores = torch.randn((4, len(options), 1009), generator=torch.Generator().manual_seed(3), dtype=dtype)
+    states, oracle = [], []
+    for i, option in enumerate(options):
+        if i == 2:
+            states.append(None)
+            continue
+        prompt = [3, 2, 17, i]
+        top = [2, 3, None, 0, None][i]
+        request = ChatRequest(messages=[{"role": "user", "content": "test"}], **option)
+        history = torch.tensor([prompt]) if request.repetition_penalty != 1 else None
+        states.append(
+            _DecodeState(
+                DecodeRow(prompt, request, top), 4, set(), RolloutSampler(request, top, scores.device), history
+            )
+        )
+        generator = None if request.seed is None else torch.Generator().manual_seed(request.seed)
+        ids = torch.tensor([prompt])
+        tokens, logprobs, candidates = [], [], []
+        for scores_i in scores[:, i : i + 1]:
+            scaled = scores_i.float() / (request.temperature or 1.0)
+            logits = scaled
+            if request.repetition_penalty != 1:
+                logits = RepetitionPenaltyLogitsProcessor(request.repetition_penalty)(ids, logits)
+            if request.temperature:
+                if request.top_k > 0:
+                    logits = TopKLogitsWarper(request.top_k)(ids, logits)
+                if request.min_p:
+                    logits = MinPLogitsWarper(request.min_p)(ids, logits)
+                if request.top_p < 1:
+                    logits = TopPLogitsWarper(request.top_p)(ids, logits)
+                token = torch.multinomial(logits.softmax(-1), 1, generator=generator)
+            else:
+                token = logits.argmax(-1, keepdim=True)
+            ids = torch.cat((ids, token), dim=-1)
+            tokens.append(token.item())
+            if top is not None:
+                logs = scaled.log_softmax(-1)[0]
+                logprobs.append(logs[token.item()].item())
+                if top:
+                    values, indices = logs.topk(top)
+                    candidates.append(dict(zip(indices.tolist(), values.tolist(), strict=True)))
+        oracle.append(Generation(tokens, "length", logprobs, candidates))
+
+    for scores_at_t in scores:
+        tokens = RolloutSampler.sample(scores_at_t, states, torch.tensor([[0]]))
+        for state, token in zip(states, tokens, strict=True):
+            if state is None:
+                assert token.item() == 0
+                continue
+            if state.history is not None:
+                state.history = torch.cat((state.history, token[None]), dim=-1)
+            state.generated.append(token.item())
+
+    assert [state.sampler.finish(state.generated, "length") for state in states if state is not None] == oracle
+
+
+@pytest.mark.parametrize(("dtype", "tolerance"), [("float32", 1e-4), ("bfloat16", 1e-2)])
+def test_small_inkling_decodes_use_batched_mm(checkpoint, monkeypatch, dtype, tolerance):
+    path, _ = checkpoint
+    original = transformers_rollout_server.load_server
+    servers = []
+
+    def load(settings):
+        server = original(settings)
+        servers.append(server)
+        return server
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "rollout",
+            "--model",
+            str(path),
+            "--device",
+            "cpu",
+            "--dtype",
+            dtype,
+            "--experts-implementation",
+            "batched_mm",
+        ],
+    )
+    monkeypatch.setattr(transformers_rollout_server, "load_server", load)
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: None)
+    transformers_rollout_server.main()
+    (server,) = servers
+    config = server.base.config.get_text_config(decoder=True)
+    prefill_impl = config._experts_implementation
+    forwards = []
+
+    def record(_model, _args, _kwargs):
+        forwards.append(config._experts_implementation)
+
+    server.base.register_forward_pre_hook(record, with_kwargs=True)
+    body = {"prompt": [2, 3, 4], "temperature": 0, "max_tokens": 3, "ignore_eos": True, "logprobs": 1}
+    with TestClient(build_app(server)) as client:
+        result = client.post("/v1/completions", json=body)
+        assert result.status_code == 200, result.text
+    assert prefill_impl != "batched_mm"
+    assert forwards == [prefill_impl, "batched_mm", "batched_mm"]
+    assert config._experts_implementation == prefill_impl
+    baseline = original(replace(server.settings, experts_implementation="auto"))
+    with TestClient(build_app(baseline)) as client:
+        expected = client.post("/v1/completions", json=body).json()["choices"][0]
+    actual = result.json()["choices"][0]
+    assert actual["token_ids"] == expected["token_ids"]
+    assert actual["logprobs"]["token_logprobs"] == pytest.approx(expected["logprobs"]["token_logprobs"], abs=tolerance)
+
+    forwards.clear()
+    request = ChatRequest(messages=[{"role": "user", "content": "test"}], max_tokens=2, temperature=0, ignore_eos=True)
+    rows = [DecodeRow([2, 3, 4], request, None) for _ in range(17)]
+    server._generate(server.served_name, rows)
+    assert forwards == [prefill_impl, prefill_impl]
+    assert all(len(row.result.result().ids) == 2 for row in rows)
+
+
+def test_sleep_drains_decode_and_preserves_adapter_after_wake(checkpoint, tmp_path, monkeypatch):
+    path, model = checkpoint
+    adapter = tmp_path / "policy"
+    adapter.mkdir()
+    _save_adapter(model, adapter)
+    server = load_server(ServerSettings(model=str(path), dtype="float32", device="cpu"))
+    decoding, release = Event(), Event()
+    body = {
+        "model": "policy",
+        "messages": [{"role": "user", "content": "The capital of France is"}],
+        "seed": 17,
+        "max_tokens": 3,
+        "ignore_eos": True,
+        "return_token_ids": True,
+    }
+
+    def hold_decode(_model, _args, kwargs):
+        if kwargs["cache"] is not None and not decoding.is_set():
+            decoding.set()
+            assert release.wait(timeout=10)
+
+    with TestClient(build_app(server)) as client:
+        assert client.post("/v1/load_lora_adapter", json={"lora_name": "policy", "lora_path": str(adapter)}).is_success
+        expected = client.post("/v1/chat/completions", json=body).json()["choices"]
+        hook = server.base.register_forward_pre_hook(hold_decode, with_kwargs=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            active = pool.submit(client.post, "/v1/chat/completions", json=body)
+            try:
+                assert decoding.wait(timeout=5)
+                sleeping = pool.submit(client.post, "/sleep", json={"level": 1})
+                with server._batch_ready:
+                    assert server._batch_ready.wait_for(lambda: server._power_state == "paused", timeout=5)
+                assert not sleeping.done()
+                assert client.post("/v1/chat/completions", json=body).status_code == 503
+            finally:
+                release.set()
+            assert active.result(timeout=10).json()["choices"] == expected
+            assert sleeping.result(timeout=10).is_success
+        hook.remove()
+
+        assert client.post("/sleep", json={"level": 2}).status_code == 422
+        assert client.post("/sleep").is_success
+        assert client.post("/v1/chat/completions", json=body).status_code == 503
+        assert client.post("/v1/completions", json={"prompt": [2], "prompt_logprobs": 0}).status_code == 503
+
+        def fail_move(device):
+            raise torch.OutOfMemoryError("offload did not fit" if device == "cpu" else "wake did not fit")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(server._peft, "to", fail_move)
+            with pytest.raises(torch.OutOfMemoryError, match="wake did not fit"):
+                client.post("/wake")
+            assert client.post("/v1/chat/completions", json=body).status_code == 503
+            with pytest.raises(torch.OutOfMemoryError, match="offload did not fit"):
+                client.post("/sleep")
+        assert client.post("/sleep").is_success
+        assert client.post("/wake").is_success
+        assert client.post("/wake").is_success
+        assert client.post("/v1/chat/completions", json=body).json()["choices"] == expected
 
 
 def test_sampler_preflight_and_online_completion(rollout):

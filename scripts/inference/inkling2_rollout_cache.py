@@ -62,23 +62,36 @@ def _join_kv(left: torch.Tensor, right: torch.Tensor, width: int) -> torch.Tenso
     return joined
 
 
+def _join_states(
+    left: dict[int, torch.Tensor | None], right: dict[int, torch.Tensor | None]
+) -> dict[int, torch.Tensor | None]:
+    if left.keys() != right.keys():
+        raise ValueError(f"Mismatched cache state keys: {sorted(left)} vs {sorted(right)}.")
+    joined = {}
+    for key, state in left.items():
+        added = right[key]
+        if (state is None) != (added is None):
+            raise ValueError(f"Mismatched cache state at key {key!r}: one cache is None and the other is set.")
+        joined[key] = None if state is None else torch.cat((state, added))
+    return joined
+
+
 def merge_rows(cache: DynamicCache, incoming: DynamicCache, width: int) -> None:
     """Append prefilled rows, padding only KV. The caller aligns the attention mask to the same right edge."""
-    for layer, new in zip(cache.layers, incoming.layers, strict=True):
-        for states, added in ((layer.conv_states, new.conv_states), (layer.recurrent_states, new.recurrent_states)):
-            if states.keys() != added.keys():
-                raise ValueError(f"Mismatched cache state keys: {sorted(states)} vs {sorted(added)}.")
-            for i, state in states.items():
-                if (state is None) != (added[i] is None):
-                    raise ValueError(f"Mismatched cache state at key {i!r}: one cache is None and the other is set.")
+    # Stage allocations so a failed refill leaves the live cache at its original shape.
+    joined = []
     for layer, new in zip(cache.layers, incoming.layers, strict=True):
         keep = _kv_width(layer, width)
-        layer.keys = _join_kv(layer.keys, new.keys, keep)
-        layer.values = _join_kv(layer.values, new.values, keep)
-        for states, added in ((layer.conv_states, new.conv_states), (layer.recurrent_states, new.recurrent_states)):
-            for i, state in states.items():
-                if state is not None:
-                    states[i] = torch.cat((state, added[i]))
-        # Eager cached attention computes q-k distances from these physical lengths. A uniform left
-        # shift changes neither the distance to a real token nor where the sliding window ends.
+        joined.append(
+            (
+                _join_kv(layer.keys, new.keys, keep),
+                _join_kv(layer.values, new.values, keep),
+                _join_states(layer.conv_states, new.conv_states),
+                _join_states(layer.recurrent_states, new.recurrent_states),
+            )
+        )
+    for layer, (keys, values, conv_states, recurrent_states) in zip(cache.layers, joined, strict=True):
+        layer.keys, layer.values = keys, values
+        layer.conv_states, layer.recurrent_states = conv_states, recurrent_states
+        # Eager attention measures q-k distances in physical positions, which share the same left shift.
         _set_width(layer, width)
