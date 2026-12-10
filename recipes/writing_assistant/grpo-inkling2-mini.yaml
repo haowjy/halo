@@ -178,7 +178,7 @@ rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 24
 
 enable_prefetch: true
-prefetch_depth: 2
+prefetch_depth: 1
 num_generations: 4
 loss_type: dapo
 # Small KL anchor (0 extra VRAM under PEFT) to prevent Attention Amnesia on full-attention layers 5/11/17/23 (#42).
@@ -188,8 +188,9 @@ drop_degenerate_groups: true
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
 per_device_train_batch_size: 1
-# Two groups on one trainer rank so a single tied group does not empty the step.
-gradient_accumulation_steps: 8
+# Six groups (24 rollouts/round) on one trainer rank to saturate the rollout GPU (b=24 vs b=8)
+# and cover all 4 task kinds in every optimizer step while keeping trainer micro-batch at 1.
+gradient_accumulation_steps: 24
 # Leave packed_microbatch_tokens unset at EP1: with 8 multi-turn episodes/round,
 # packing relaxes past 16,384 into ~24k-token bins when a round needs >8 bins,
 # exceeding the ~18.6k EP1 H200 memory ceiling. Unpacked 1-row micro-batches stay

@@ -620,8 +620,8 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") is None
     assert parsed_field(parsed, "max_train_row_tokens") == 16384
-    assert parsed_field(parsed, "gradient_accumulation_steps") == 8
-    assert parsed_field(parsed, "prefetch_depth") == 2
+    assert parsed_field(parsed, "gradient_accumulation_steps") == 24
+    assert parsed_field(parsed, "prefetch_depth") == 1
     assert parsed_field(parsed, "rollout_actor_budget") == 24
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
     assert (rollout.max_tokens, rollout.max_episode_tokens) == (8192, 32768)
