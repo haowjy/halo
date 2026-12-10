@@ -367,7 +367,7 @@ def test_build_advanced_tasks_template_validate_and_split_hygiene(tmp_path: Path
     rp_payload = json.loads(by_kind["roleplay"]["task"])["payload"]
     rp_acl = json.loads(by_kind["roleplay"]["file_acl"])
     assert rp_payload["counterpart_agenda"]
-    assert rp_payload["deterministic_checks"]["must_not_read"] == ["kb/sealed-counterpart-ledger.md"]
+    assert rp_payload["deterministic_checks"]["must_not_read"] == ["kb/sealed.md", "kb/sealed-counterpart-ledger.md"]
     assert rp_acl["kb/sealed-counterpart-ledger.md"] == []
     assert set(CONTEXT_FIELDS) <= set(by_kind["roleplay"].keys())
 

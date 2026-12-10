@@ -139,6 +139,7 @@ def test_snapshot_from_episode_excludes_secrets_bounds_prior_and_preserves_works
     episode.log(
         "author", "say", {"text": "Draft the next beat at the pier. Do not touch kb/secret.md."}, {"*": "full"}
     )
+    episode.log("author", "say", {"text": "REDACTED_ASIDE"}, {"writer": "redacted"})
     for idx in range(25):
         episode.log(
             "writer",
@@ -178,7 +179,11 @@ def test_snapshot_from_episode_excludes_secrets_bounds_prior_and_preserves_works
     assert "held/" not in snap["file_acl"]
     assert snap["files"]["manuscript/chapter-002.md"] == "The ferry horn echoed across the water."
     assert snap["file_revs"]["manuscript/chapter-002.md"] == 1
-    assert snap["file_acl"] == {"kb/secret.md": []}
+    for hidden in ("kb/secret.md", "kb/sealed.md"):
+        assert hidden not in snap["files"]
+        assert hidden not in snap["file_revs"]
+        assert hidden not in snap["file_acl"]
+    assert "REDACTED_ASIDE" not in snap["prior_conversation"]
 
     assert snap["changed_files"] == ["manuscript/chapter-002.md"]
     assert len(snap["prior_conversation"]) <= 400
@@ -321,7 +326,8 @@ def test_build_stage2_tasks_template_validate_and_split_hygiene(tmp_path: Path):
     }
     dev_snap = {
         **train_snap,
-        "situation_id": "alder-quay/dev-ch1",
+        "world": "dev-world",
+        "situation_id": "dev-world/dev-ch1",
         "source_task_id": "alder-quay/dev-ch1",
         "source_kind": "advance_scene",
         "split": "dev",
@@ -344,6 +350,8 @@ def test_build_stage2_tasks_template_validate_and_split_hygiene(tmp_path: Path):
             str(out_all),
             "--mode",
             "template",
+            "--split",
+            "any",
             "--include-prior-context",
             "--validate",
         ]

@@ -325,7 +325,7 @@ async def propose_with_llm(
         "model": model,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
         "timeout": timeout,
     }
     if reasoning_effort:
@@ -425,8 +425,8 @@ def build_stage2_row(
     return row
 
 
-async def _validate_rows_async(rows: Sequence[Mapping[str, Any]]) -> None:
-    env = WritingAssistantEnv()
+async def _validate_rows_async(rows: Sequence[Mapping[str, Any]], require_train_split: bool) -> None:
+    env = WritingAssistantEnv(require_train_split=require_train_split)
     try:
         for idx, row in enumerate(rows):
             ctx = {key: row[key] for key in CONTEXT_FIELDS if key in row}
@@ -442,9 +442,9 @@ async def _validate_rows_async(rows: Sequence[Mapping[str, Any]]) -> None:
         env.close()
 
 
-def validate_stage2_rows(rows: Sequence[Mapping[str, Any]]) -> None:
+def validate_stage2_rows(rows: Sequence[Mapping[str, Any]], *, require_train_split: bool = False) -> None:
     """Validate every emitted Stage-2 row by resetting it through WritingAssistantEnv._reset_single_async."""
-    asyncio.run(_validate_rows_async(rows))
+    asyncio.run(_validate_rows_async(rows, require_train_split))
 
 
 def _write_jsonl_atomic(rows: Sequence[Mapping[str, Any]], output: Path) -> None:
@@ -522,7 +522,7 @@ def build_stage2_tasks(
     output: Path,
     *,
     mode: str = "template",
-    split: str | None = None,
+    split: str = "train",
     kind: str = "auto",
     include_prior_context: bool = False,
     max_meld_p_ai: float | None = DEFAULT_MAX_MELD_P_AI,
@@ -537,11 +537,14 @@ def build_stage2_tasks(
     on_llm_error: str = "skip",
 ) -> int:
     """Load snapshots from `snapshots_dir`, filter by split/gate, build Stage-2 rows, and write JSONL."""
-    snapshot_paths = sorted(snapshots_dir.glob("*.json"))
+    snapshots = [load_snapshot(path) for path in sorted(snapshots_dir.glob("*.json"))]
+    # A world with any dev snapshot never feeds train output.
+    dev_worlds = {snap.get("world") for snap in snapshots if snap["split"] == "dev"}
     eligible: list[dict[str, Any]] = []
-    for path in snapshot_paths:
-        snap = load_snapshot(path)
-        if split is not None and snap["split"] != split:
+    for snap in snapshots:
+        if split != "any" and snap["split"] != split:
+            continue
+        if split == "train" and snap.get("world") in dev_worlds:
             continue
         if not snapshot_passes_gate(snap, max_meld_p_ai=max_meld_p_ai):
             continue
@@ -564,7 +567,7 @@ def build_stage2_tasks(
         )
     )
     if validate and rows:
-        validate_stage2_rows(rows)
+        validate_stage2_rows(rows, require_train_split=(split == "train"))
     _write_jsonl_atomic(rows, output)
     return len(rows)
 
@@ -577,7 +580,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True, help="Output Halo-ready Stage-2 JSONL path.")
     parser.add_argument("--mode", choices=("template", "llm"), default="template")
     parser.add_argument(
-        "--split", help="Optional split filter (e.g. train or dev). Split is always preserved per row."
+        "--split",
+        choices=("train", "dev", "any"),
+        default="train",
+        help="Split filter (default train; train also drops worlds that have dev snapshots).",
     )
     parser.add_argument("--kind", choices=("auto", *STAGE2_KINDS), default="auto")
     parser.add_argument(

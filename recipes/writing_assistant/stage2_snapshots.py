@@ -16,7 +16,7 @@ from writing_assistant.episode import Episode
 from writing_assistant.episode.store import LOCAL_DEV
 from writing_assistant.suites import SUBJECT
 
-from recipes.writing_assistant.dataset import reject_private, workspace_only
+from recipes.writing_assistant.dataset import reject_private
 from recipes.writing_assistant.episode_helpers import norm_path_safe, subject_writes
 from recipes.writing_assistant.live_author import author_excluded_paths
 
@@ -140,8 +140,8 @@ def _dialogue_lines(episode: Episode, excluded: frozenset[str], per_turn_cap: in
     for event in episode.events:
         if event.kind != "say":
             continue
-        visible = event.visible_to or {}
-        if subject_actors and "*" not in visible and not (subject_actors & visible.keys()):
+        # Only lines a subject heard in full; redacted or existence-only lines stay out of the digest.
+        if not any((event.visible_to.get(actor) or event.visible_to.get("*")) == "full" for actor in subject_actors):
             continue
         raw_text = str(event.data.get("text") or "")
         cleaned = _sanitize_text(raw_text, excluded)
@@ -270,12 +270,12 @@ def snapshot_from_episode(
 
     reject_private(episode.split, set(episode.files.keys()) | set(acl.keys()))
 
-    files = workspace_only(dict(episode.files))
-    file_revs = workspace_only({path: int(rev) for path, rev in episode.file_revs.items()})
-    file_acl = workspace_only({path: list(readers) for path, readers in acl.items()})
+    # Secret and must_not_read files stay out of the snapshot, like held/ and local_dev paths.
     excluded = author_excluded_paths(payload)
-    writes = workspace_only(subject_writes(episode))
-    changed_files = sorted(path for path in writes if not _is_hidden_path(path, excluded))
+    files = {path: text for path, text in episode.files.items() if not _is_hidden_path(path, excluded)}
+    file_revs = {path: int(rev) for path, rev in episode.file_revs.items() if not _is_hidden_path(path, excluded)}
+    file_acl = {path: list(readers) for path, readers in acl.items() if not _is_hidden_path(path, excluded)}
+    changed_files = sorted(path for path in subject_writes(episode) if not _is_hidden_path(path, excluded))
     prior_conversation = build_prior_conversation(
         episode,
         excluded_paths=excluded,
