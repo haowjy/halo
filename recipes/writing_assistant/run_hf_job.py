@@ -46,6 +46,36 @@ def _load_yaml_config(path: Path) -> dict[str, Any]:
     return data
 
 
+def _resolve_model_path(model: str) -> str:
+    """Resolve a Hub repo ID to a local snapshot directory so server and trainer share one exact path."""
+    candidate = Path(model)
+    if candidate.is_dir():
+        return str(candidate.resolve())
+    from huggingface_hub import snapshot_download  # noqa: PLC0415 - lazy runtime import
+
+    resolved = snapshot_download(model)
+    print(f"[run_hf_job] Resolved model {model!r} -> {resolved}", flush=True)  # noqa: T201
+    return resolved
+
+
+def _write_effective_config(
+    cfg: dict[str, Any],
+    output_dir: Path,
+    *,
+    resolved_model: str,
+    dataset: str | None = None,
+) -> Path:
+    """Write a job-scoped YAML config with resolved model_name_or_path and optional dataset override."""
+    effective = dict(cfg)
+    effective["model_name_or_path"] = resolved_model
+    if dataset is not None:
+        effective["dataset"] = [dataset]
+    config_path = output_dir / "log" / "effective_config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(yaml.safe_dump(effective, sort_keys=False), encoding="utf-8")
+    return config_path
+
+
 def _parse_server_host_port(url: str) -> tuple[str, int]:
     parsed = urlparse(url)
     host = parsed.hostname or "127.0.0.1"
@@ -432,9 +462,10 @@ def verify_adapter(base_model: str, adapter_dir: Path, *, device: str = "auto") 
 
 def run_job(args: argparse.Namespace) -> int:
     cfg = _load_yaml_config(args.config)
-    model = args.model or cfg.get("model_name_or_path")
-    if not model:
+    raw_model = args.model or cfg.get("model_name_or_path")
+    if not raw_model:
         raise ValueError("model_name_or_path missing from config and --model not provided")
+    model = _resolve_model_path(str(raw_model))
     output_dir = Path(args.output_dir or cfg.get("output_dir") or "/tmp/writing-assistant-inkling2-mini-grpo")
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -442,6 +473,13 @@ def run_job(args: argparse.Namespace) -> int:
         adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
         verify_adapter(model, adapter_dir, device=args.verify_device)
         return 0
+
+    effective_config_path = _write_effective_config(
+        cfg,
+        output_dir,
+        resolved_model=model,
+        dataset=args.dataset,
+    )
 
     pad_token = args.pad_token if args.pad_token is not None else cfg.get("pad_token")
     rollout_url = args.rollout_server_url or cfg.get("rollout_server_url") or "http://127.0.0.1:8000"
@@ -507,7 +545,7 @@ def run_job(args: argparse.Namespace) -> int:
         sys.executable,
         "-m",
         "recipes.writing_assistant.train",
-        str(args.config),
+        str(effective_config_path),
         *train_args,
     ]
 
@@ -600,12 +638,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="GRPO YAML config path.")
     parser.add_argument("--model", help="Override model_name_or_path from config.")
+    parser.add_argument("--dataset", help="Override dataset path in the generated effective YAML config.")
     parser.add_argument("--pad-token", help="Override pad_token from config.")
     parser.add_argument("--output-dir", type=Path, help="Override output_dir from config.")
     parser.add_argument("--rollout-server-url", help="Override rollout_server_url from config.")
     parser.add_argument("--trainer-gpu", default="0", help="CUDA_VISIBLE_DEVICES for the trainer (default: 0).")
     parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for the rollout server (default: 1).")
-    parser.add_argument("--max-batch-size", type=int, default=16)
+    parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--batch-wait-ms", type=float, default=75.0)
     parser.add_argument("--nccl-timeout-minutes", type=int, default=105)
     parser.add_argument("--health-timeout-s", type=float, default=DEFAULT_HEALTH_TIMEOUT_S)

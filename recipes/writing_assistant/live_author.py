@@ -266,7 +266,8 @@ class LiveAuthorSession:
         meld_best_of: int = 2,
         temperature: float = 0.55,
         retry_temperature: float = 0.4,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
+        disable_thinking: bool = True,
         meld_scorer: MeldScorer | None = None,
         excluded_paths: frozenset[str] = frozenset(),
     ) -> None:
@@ -278,6 +279,7 @@ class LiveAuthorSession:
         self._temperature = temperature
         self._retry_temperature = retry_temperature
         self._max_tokens = max_tokens
+        self._disable_thinking = bool(disable_thinking)
         self._meld_scorer = meld_scorer
         self._excluded_paths = excluded_paths
         self._messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -348,15 +350,17 @@ class LiveAuthorSession:
         last_finish_reason = ""
         for call_idx in range(max_calls):
             temp = self._temperature if call_idx == 0 else self._retry_temperature
-            response = await chat_completion(
-                self._client,
-                model=self._model,
-                messages=self._messages,
-                tools=_AUTHOR_TOOLS,
-                tool_choice="required",
-                temperature=temp,
-                max_tokens=self._max_tokens,
-            )
+            request_kwargs: dict[str, Any] = {
+                "model": self._model,
+                "messages": self._messages,
+                "tools": _AUTHOR_TOOLS,
+                "tool_choice": "required",
+                "temperature": temp,
+                "max_tokens": self._max_tokens,
+            }
+            if self._disable_thinking:
+                request_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+            response = await chat_completion(self._client, **request_kwargs)
             choice = response.choices[0]
             msg = choice.message
             last_reasoning = get_reasoning_text(msg) or ""

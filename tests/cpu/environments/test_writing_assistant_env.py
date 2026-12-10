@@ -27,7 +27,7 @@ from halo.environments.episodes.messages import Message
 from halo.environments.registry import build_environment
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from halo.rewards.scorers import judge
-from recipes.writing_assistant import train
+from recipes.writing_assistant import run_hf_job, train
 from recipes.writing_assistant.compaction import Compaction, schema_tokens
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world, order_jsonl_longest_first
 from recipes.writing_assistant.env import WritingAssistantEnv, register_writing_assistant
@@ -619,18 +619,20 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") is None
-    assert parsed_field(parsed, "max_train_row_tokens") == 16385
+    assert parsed_field(parsed, "max_train_row_tokens") == 16384
     assert parsed_field(parsed, "gradient_accumulation_steps") == 8
+    assert parsed_field(parsed, "prefetch_depth") == 2
+    assert parsed_field(parsed, "rollout_actor_budget") == 24
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
-    assert (rollout.max_tokens, rollout.max_episode_tokens) == (16384, 131072)
+    assert (rollout.max_tokens, rollout.max_episode_tokens) == (8192, 32768)
     env = WritingAssistantEnv(**parsed_field(parsed, "environment_kwargs"))
     assert {level: env.reasoning_terms_for_effort(level) for level in ("low", "medium", "high")} == {
-        "low": (8000, 0.01),
-        "medium": (16000, 0.01),
-        "high": (32000, 0.01),
+        "low": (4000, 0.01),
+        "medium": (8000, 0.01),
+        "high": (16000, 0.01),
     }
-    assert rollout.request_timeout == 3600
-    assert rollout.episode_timeout == 5400
+    assert rollout.request_timeout == 1800
+    assert rollout.episode_timeout == 1800
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "request_met"}
     assert judges["canon"].unless == "canon_off"
@@ -845,6 +847,76 @@ def test_order_jsonl_longest_first(tmp_path):
     assert order_jsonl_longest_first(src, dst) == 3
     ordered = [json.loads(line)["situation_id"] for line in dst.read_text(encoding="utf-8").splitlines()]
     assert ordered == ["long", "fallback_medium", "short"]
+
+
+@pytest.mark.parametrize("disable_thinking", [True, False])
+def test_live_author_defaults_max_tokens_and_disable_thinking(monkeypatch, disable_thinking):
+    captured: list[dict] = []
+
+    async def fake_chat(client, **kwargs):
+        captured.append(kwargs)
+        tc = SimpleNamespace(
+            id="call_msg",
+            function=SimpleNamespace(name="message", arguments='{"text": "Tighten the opening."}'),
+        )
+        msg = SimpleNamespace(content="", tool_calls=[tc])
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")])
+
+    monkeypatch.setattr("recipes.writing_assistant.live_author.chat_completion", fake_chat)
+    episode = Episode("live-test", "live-test", "situations", "train")
+    episode.state["converse"] = {"ended": None}
+    session = LiveAuthorSession(
+        client=object(),
+        model="zai-org/GLM-5.3-Flash",
+        actor="author",
+        system_prompt="You are the author.",
+        meld_best_of=1,
+        disable_thinking=disable_thinking,
+    )
+    reply = asyncio.run(session.reply(episode, "Here is the draft."))
+    assert reply == "Tighten the opening."
+    assert len(captured) == 1
+    assert captured[0]["max_tokens"] == 4096
+    if disable_thinking:
+        assert captured[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    else:
+        assert "extra_body" not in captured[0]
+
+
+def test_run_hf_job_effective_config_and_model_resolution(tmp_path, monkeypatch):
+    parser = run_hf_job.build_parser()
+    parsed_args = parser.parse_args(["--dataset", "/data/custom-train.jsonl"])
+    assert parsed_args.max_batch_size == 32
+    assert parsed_args.dataset == "/data/custom-train.jsonl"
+
+    local_model_dir = tmp_path / "local-model"
+    local_model_dir.mkdir()
+    assert run_hf_job._resolve_model_path(str(local_model_dir)) == str(local_model_dir.resolve())
+
+    fake_snapshot = tmp_path / "hub-snapshot"
+    fake_snapshot.mkdir()
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo_id: str(fake_snapshot))
+    resolved = run_hf_job._resolve_model_path("thinkingmachines/Inkling-2-Mini")
+    assert resolved == str(fake_snapshot)
+
+    base_cfg = {
+        "model_name_or_path": "thinkingmachines/Inkling-2-Mini",
+        "dataset": ["/tmp/writing-assistant-train.jsonl"],
+        "max_train_row_tokens": 16384,
+    }
+    output_dir = tmp_path / "run-out"
+    effective_path = run_hf_job._write_effective_config(
+        base_cfg,
+        output_dir,
+        resolved_model=resolved,
+        dataset="/data/custom-train.jsonl",
+    )
+    assert effective_path == output_dir / "log" / "effective_config.yaml"
+    effective_cfg = run_hf_job._load_yaml_config(effective_path)
+    assert effective_cfg["model_name_or_path"] == str(fake_snapshot)
+    assert effective_cfg["dataset"] == ["/data/custom-train.jsonl"]
+    assert effective_cfg["max_train_row_tokens"] == 16384
+    assert base_cfg["dataset"] == ["/tmp/writing-assistant-train.jsonl"]
 
 
 if __name__ == "__main__":
