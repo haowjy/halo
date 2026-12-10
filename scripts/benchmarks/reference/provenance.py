@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import marshal
@@ -15,7 +16,7 @@ import shutil
 import site
 import subprocess
 import sysconfig
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from scripts.benchmarks.reference.rows import CANONICAL_FILE, KIT_DIR, REPO_ROOT, ROWS_FILE, data_dir, sample_path
@@ -40,13 +41,16 @@ KIT_MODULES = (
 KIT_PATH = KIT_DIR.relative_to(REPO_ROOT).as_posix()
 # The helpers outside the kit's directory that build the base tree.
 KIT_HELPERS = ("tests/common/equivalence/revisions.py", "tests/common/ports.py", "tests/common/repo.py")
-# The package files above the kit's directory and its helpers, which the driver's imports run first: one the head adds
-# or changes runs the head's code in the driver, before any launch.
-KIT_PACKAGE_FILES = tuple(
+# The modules the driver imports outside the kit's directory, as paths without a suffix: the packages above the kit's
+# directory and its helpers, which its imports run first, the kit's own package, and the helpers.
+KIT_IMPORTED_MODULES = tuple(
     sorted(
-        f"{parent}/__init__.py"
-        for parent in {parent for path in (KIT_PATH, *KIT_HELPERS) for parent in PurePosixPath(path).parents}
-        if parent != PurePosixPath(".")
+        {
+            module.as_posix()
+            for path in (KIT_PATH, *KIT_HELPERS)
+            for module in (PurePosixPath(path).with_suffix(""), *PurePosixPath(path).parents)
+            if module != PurePosixPath(".")
+        }
     )
 )
 # What a base commit must hold to be measured: the kit's modules and rows, and its helpers.
@@ -112,18 +116,82 @@ def _tree_entries(directory: Path) -> list[Path]:
     return sorted(path for path in directory.rglob("*") if path.is_file() or path.is_symlink())
 
 
+def _imported_module_files(tree: Path) -> set[str]:
+    """The files and links of ``tree`` Python could import a module of :data:`KIT_IMPORTED_MODULES` from: the module or
+    its package's ``__init__``, under every suffix Python imports (source, bytecode, extension modules). A module takes
+    the place of a namespace directory beside it, and a package or an extension module that of a ``.py`` file, so one
+    the head adds runs its code in the driver, before any launch."""
+    return {
+        f"{module}{name}"
+        for module in KIT_IMPORTED_MODULES
+        for suffix in importlib.machinery.all_suffixes()
+        for name in (suffix, f"/__init__{suffix}")
+        if os.path.lexists(tree / f"{module}{name}")
+    }
+
+
+@functools.cache
+def _compiled_source(source: str, size: int, mtime_ns: int, optimize: int):
+    """The code object compiling ``source`` gives at ``optimize``, as the import system compiles a module; None when it
+    does not compile. ``size`` and ``mtime_ns`` key the cache to the source's state."""
+    try:
+        return compile(Path(source).read_bytes(), source, "exec", dont_inherit=True, optimize=optimize)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _cache_runs_other_code(source: Path, cache: Path) -> bool:
+    """Whether importing ``source`` would run ``cache``, its bytecode cache, holding code objects other than ``source``
+    compiles to, or an unchecked hash-based cache, which Python runs without reading the source. A checked hash-based
+    cache counts whatever hash it holds, as ``--check-hash-based-pycs never`` runs it unchecked; a timestamp cache
+    counts only while its header names the source's modification time and size."""
+    try:
+        data, stat = cache.read_bytes(), source.stat()
+    except OSError:  # no cache
+        return False
+    flags = int.from_bytes(data[4:8], "little")
+    if data[:4] != importlib.util.MAGIC_NUMBER or len(data) < 16 or flags & ~0b11:
+        return False  # Python compiles the source instead
+    if flags == 0b01:
+        return True
+    timestamp = b"".join((value & 0xFFFFFFFF).to_bytes(4, "little") for value in (int(stat.st_mtime), stat.st_size))
+    if not flags & 0b01 and data[8:16] != timestamp:
+        return False  # stale, so Python compiles the source instead
+    try:
+        return marshal.loads(data[16:]) != _compiled_source(str(source), stat.st_size, stat.st_mtime_ns, -1)
+    except (EOFError, TypeError, ValueError):
+        return True
+
+
+def _caches_running_other_code(tree: Path, files: Iterable[str]) -> set[str]:
+    """The bytecode caches of ``tree`` importing a ``.py`` file of ``files`` would run in its place with other code
+    (:func:`_cache_runs_other_code`), by path relative to ``tree``. Under a pycache prefix Python reads none of them."""
+    caches = set()
+    for path in files:
+        source = tree / path
+        if path.endswith(".py") and source.is_file():
+            cache = Path(importlib.util.cache_from_source(source))
+            if cache.is_relative_to(tree) and _cache_runs_other_code(source, cache):
+                caches.add(cache.relative_to(tree).as_posix())
+    return caches
+
+
 def kit_files(*trees: Path) -> list[str]:
-    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`),
-    :data:`KIT_HELPERS` and :data:`KIT_PACKAGE_FILES`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
+    """Every file and link under the kit's directory in any of ``trees`` (:func:`_tree_entries`), every file Python
+    could import the modules the driver imports outside it from (:func:`_imported_module_files`), and
+    :data:`KIT_HELPERS`, by path relative to the tree. Each side launches its own tree's copy of the kit's scripts, and
     Python finds a module beside a script before the standard library's, so an entry added there changes what that side
-    runs. Bytecode caches are left out: importing the kit writes them into the head's directory."""
+    runs. A bytecode cache of one of those counts only when importing it would run other code from the cache
+    (:func:`_caches_running_other_code`): importing the kit writes caches into the head's directory."""
     found = {
         path.relative_to(tree).as_posix()
         for tree in trees
         for path in _tree_entries(tree / KIT_PATH)
         if "__pycache__" not in path.parts
     }
-    return [*sorted(found), *KIT_HELPERS, *KIT_PACKAGE_FILES]
+    found |= {path for tree in trees for path in _imported_module_files(tree)}
+    found |= {path for tree in trees for path in _caches_running_other_code(tree, found | set(KIT_HELPERS))}
+    return [*sorted(found - set(KIT_HELPERS)), *KIT_HELPERS]
 
 
 def kit_fingerprint(head: Path, base: Path, files: Sequence[str]) -> dict[str, dict[str, str | None]]:
@@ -182,16 +250,6 @@ def directory_stats(directories: Sequence[Path]) -> dict[str, tuple[int, int]]:
                     entry = os.lstat(path)
                     stats[path] = (entry.st_size, entry.st_mtime_ns)
     return stats
-
-
-@functools.cache
-def _compiled_source(source: str, size: int, mtime_ns: int, optimize: int):
-    """The code object compiling ``source`` gives at ``optimize``, as the import system compiles a module; None when it
-    does not compile. ``size`` and ``mtime_ns`` key the cache to the source's state."""
-    try:
-        return compile(Path(source).read_bytes(), source, "exec", dont_inherit=True, optimize=optimize)
-    except (OSError, SyntaxError, ValueError):
-        return None
 
 
 def _is_inert_bytecode(path: str) -> bool:

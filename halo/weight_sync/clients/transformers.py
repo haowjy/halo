@@ -46,6 +46,7 @@ class TransformersWeightSyncClient(WeightSyncClientBase):
         "max_loras": ("max_loras",),
         RUNTIME_ADAPTER_ROUTES_FACT: ("runtime_lora_updating",),
     }
+    MODEL_RANK_FACTS = ()
     CHUNK_STAGER = PackedChunkStager
 
     @classmethod
