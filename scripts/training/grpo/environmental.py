@@ -37,14 +37,22 @@ the rollout-server contract.
 
 import asyncio
 import logging
-from collections.abc import Container, Sequence
+from collections.abc import Container, Iterator, Sequence
+from contextlib import contextmanager
 
+import requests
+import torch
 from datasets import DatasetDict, Features
 from transformers import TrainerCallback
 from trl import GRPOConfig
 
 from halo.config_validation import reject_unsupported_args
-from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRPOScriptArguments, EnvironmentConfig
+from halo.configs.grpo_environmental import (
+    TRANSFORMERS_BACKEND,
+    AsyncRolloutConfig,
+    EnvironmentalGRPOScriptArguments,
+    EnvironmentConfig,
+)
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, ModelArguments
 from halo.data.chat_render import render_generation_prompt
@@ -385,6 +393,41 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
     return DatasetDict(processed)
 
 
+@contextmanager
+def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iterator[None]:
+    """Offload trainer weights and wake colocated rollout servers for preflight probes, then re-sleep and reload."""
+    if not (async_config.colocated_rollout_sleep and async_config.rollout_backend == TRANSFORMERS_BACKEND):
+        yield
+        return
+    first_param = next(model.parameters(), None)
+    orig_device = first_param.device if first_param is not None else torch.device("cpu")
+    urls = async_config.get_server_urls()
+    timeout = async_config.rollout_connection_timeout
+    model.to("cpu")
+    if orig_device.type == "cuda":
+        with torch.cuda.device(orig_device):
+            torch.cuda.empty_cache()
+    woke = False
+    try:
+        for url in urls:
+            resp = requests.post(f"{url.rstrip('/')}/wake", timeout=timeout)
+            resp.raise_for_status()
+        woke = True
+        yield
+    finally:
+        slept = True
+        if woke:
+            for url in urls:
+                try:
+                    resp = requests.post(f"{url.rstrip('/')}/sleep", json={"level": 1}, timeout=timeout)
+                    resp.raise_for_status()
+                except Exception as exc:
+                    logger.warning("Failed to re-sleep colocated rollout server %s after preflight: %s", url, exc)
+                    slept = False
+        if slept:
+            model.to(orig_device)
+
+
 def main(*, extra_callbacks: Sequence[TrainerCallback] = ()) -> None:
     args, env_config, async_config, grpo_config, model_config, dist_args = parse_script_args(
         EnvironmentalGRPOScriptArguments,
@@ -496,53 +539,54 @@ def main(*, extra_callbacks: Sequence[TrainerCallback] = ()) -> None:
     template_kwargs = probe_template_kwargs(async_config, probe_env)
     prompt_budget = (args.max_prompt_length or 0) + measure_env_prompt_overhead(probe_env, tokenizer, template_kwargs)
     full_trajectory_tokens = prompt_budget + worst_case_generation(async_config, max_turns)
-    verify_context_window(
-        async_config.get_server_urls(),
-        single_turn_tokens=prompt_budget + async_config.rollout_max_tokens,
-        full_trajectory_tokens=full_trajectory_tokens,
-        backend=async_config.rollout_backend,
-        connection_timeout=async_config.rollout_connection_timeout,
-    )
-    verify_turn_deadline(
-        async_config.get_server_urls(),
-        async_config.rollout_max_tokens,
-        async_config.request_timeout,
-        backend=async_config.rollout_backend,
-        connection_timeout=async_config.rollout_connection_timeout,
-    )
-    verify_server_flags(
-        async_config.get_server_urls(),
-        server_requirements(async_config, probe_env, model),
-        backend=async_config.rollout_backend,
-        connection_timeout=async_config.rollout_connection_timeout,
-    )
-    if async_config.rollout_sync_topology == "single_group":
-        verify_group_servers(
+    with _colocated_preflight_window(model, async_config):
+        verify_context_window(
             async_config.get_server_urls(),
+            single_turn_tokens=prompt_budget + async_config.rollout_max_tokens,
+            full_trajectory_tokens=full_trajectory_tokens,
             backend=async_config.rollout_backend,
             connection_timeout=async_config.rollout_connection_timeout,
         )
-    verify_served_template(async_config, probe_env, tokenizer)
-    # The IS ratio divides by the engine's logprobs: they must be the sampling distribution's.
-    verify_sampler_logprob_reference(
-        async_config.get_server_urls(),
-        temperature=async_config.rollout_temperature,
-        top_p=async_config.rollout_top_p,
-        top_k=async_config.rollout_top_k,
-        min_p=async_config.rollout_min_p,
-        repetition_penalty=async_config.rollout_repetition_penalty,
-        sequence_ratio_active=async_config.build_isr_mask_config().sums_sequence_logratio,
-        backend=async_config.rollout_backend,
-        connection_timeout=async_config.rollout_connection_timeout,
-    )
-    # The engine re-score reads each train row off the prompt log-probs: they must not depend on the batch.
-    if async_config.isr_engine_reference:
-        verify_engine_prompt_logprobs(
+        verify_turn_deadline(
             async_config.get_server_urls(),
-            tokenizer,
+            async_config.rollout_max_tokens,
+            async_config.request_timeout,
             backend=async_config.rollout_backend,
             connection_timeout=async_config.rollout_connection_timeout,
         )
+        verify_server_flags(
+            async_config.get_server_urls(),
+            server_requirements(async_config, probe_env, model),
+            backend=async_config.rollout_backend,
+            connection_timeout=async_config.rollout_connection_timeout,
+        )
+        if async_config.rollout_sync_topology == "single_group":
+            verify_group_servers(
+                async_config.get_server_urls(),
+                backend=async_config.rollout_backend,
+                connection_timeout=async_config.rollout_connection_timeout,
+            )
+        verify_served_template(async_config, probe_env, tokenizer)
+        # The IS ratio divides by the engine's logprobs: they must be the sampling distribution's.
+        verify_sampler_logprob_reference(
+            async_config.get_server_urls(),
+            temperature=async_config.rollout_temperature,
+            top_p=async_config.rollout_top_p,
+            top_k=async_config.rollout_top_k,
+            min_p=async_config.rollout_min_p,
+            repetition_penalty=async_config.rollout_repetition_penalty,
+            sequence_ratio_active=async_config.build_isr_mask_config().sums_sequence_logratio,
+            backend=async_config.rollout_backend,
+            connection_timeout=async_config.rollout_connection_timeout,
+        )
+        # The engine re-score reads each train row off the prompt log-probs: they must not depend on the batch.
+        if async_config.isr_engine_reference:
+            verify_engine_prompt_logprobs(
+                async_config.get_server_urls(),
+                tokenizer,
+                backend=async_config.rollout_backend,
+                connection_timeout=async_config.rollout_connection_timeout,
+            )
 
     # A bad judge URL/key/model would mark every episode invalid and train on zero advantage.
     verify_backend_on_rank0(
