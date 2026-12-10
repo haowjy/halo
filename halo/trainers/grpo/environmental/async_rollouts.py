@@ -245,12 +245,16 @@ class AsyncRolloutMixin:
             self.model, self.parallelism_config, resolve_weight_sync_client(config.rollout_backend)
         )
         serving = resolve_adapter_serving(self.model)
-        verify_adapter_servers(
-            config.get_server_urls(),
-            build_adapter_requirements(serving, config),
-            backend=config.rollout_backend,
-            connection_timeout=config.rollout_connection_timeout,
-        )
+        self._prepare_colocated_rollout()
+        try:
+            verify_adapter_servers(
+                config.get_server_urls(),
+                build_adapter_requirements(serving, config),
+                backend=config.rollout_backend,
+                connection_timeout=config.rollout_connection_timeout,
+            )
+        finally:
+            self._finish_colocated_rollout()
         self._pushes_base = pushes_base(self.model, adapter_sync=True)
         self._adapter_versions = AdapterVersions()
         self._adapter_routes = AdapterRoutes(resolve_weight_sync_client(config.rollout_backend).is_adapter_missing)
