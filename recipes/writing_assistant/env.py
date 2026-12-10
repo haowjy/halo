@@ -110,7 +110,6 @@ class _Situation:
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
     situation_id: str = ""
-    effort: str | None = None
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -653,14 +652,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             _active_judges(task, episode),
             live_author=live_author_session,
             situation_id=str(context["situation_id"]),
-            effort=context.get("reasoning_effort"),
         )
         _append_episode_log(
             {
                 "event": "reset",
                 "t": time.time(),
                 "situation_id": state.situation_id,
-                "effort": state.effort,
                 "kind": task.kind,
             }
         )
@@ -989,7 +986,6 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 "event": "graded",
                 "t": time.time(),
                 "situation_id": state.situation_id,
-                "effort": state.effort,
                 "kind": kind,
                 "status": episode.status,
                 "failure": episode.failure_reason,

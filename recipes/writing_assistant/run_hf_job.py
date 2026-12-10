@@ -172,7 +172,9 @@ class _LogStreamer:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5.0)
+        # run_job's finally stops the streamer even when the rollout server failed before the trainer started.
+        if self._thread.ident is not None:
+            self._thread.join(timeout=5.0)
 
     def _run(self) -> None:
         while not self._path.exists():
