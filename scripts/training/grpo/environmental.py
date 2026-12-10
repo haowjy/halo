@@ -36,6 +36,7 @@ the rollout-server contract.
 """
 
 import asyncio
+import gc
 import logging
 from collections.abc import Container, Iterator, Sequence
 from contextlib import contextmanager
@@ -405,8 +406,12 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
     timeout = async_config.rollout_connection_timeout
     model.to("cpu")
     if orig_device.type == "cuda":
+        gc.collect()
         with torch.cuda.device(orig_device):
             torch.cuda.empty_cache()
+            alloc_gb = torch.cuda.memory_allocated(orig_device) / (1024**3)
+            res_gb = torch.cuda.memory_reserved(orig_device) / (1024**3)
+        logger.info("Preflight offloaded trainer model: cuda allocated=%.2f GiB reserved=%.2f GiB", alloc_gb, res_gb)
     woke = False
     try:
         for url in urls:

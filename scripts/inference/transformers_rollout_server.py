@@ -104,6 +104,7 @@ class ServerSettings:
     batch_wait_ms: float = 25.0
     compile_decode: bool = False
     compile_decode_buckets: tuple[int, ...] = DEFAULT_DECODE_BUCKETS
+    require_compile_decode: bool = False
 
     def __post_init__(self) -> None:
         if self.max_batch_size < 1:
@@ -138,6 +139,7 @@ class LoadAdapterRequest(AdapterRequest):
 
 class SleepRequest(BaseModel):
     level: Literal[1] = 1
+    abort_inflight: bool = False
 
 
 class SamplingRequest(BaseModel):
@@ -566,6 +568,7 @@ class RolloutServer:
         self._lock = Lock()
         self._power_lock = Lock()
         self._power_state: Literal["awake", "paused", "asleep"] = "awake"
+        self._abort_inflight = False
         self._home_device = model.device
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
@@ -612,16 +615,27 @@ class RolloutServer:
             "instance_id": _INSTANCE_ID,
         }
 
-    def sleep(self) -> None:
-        """Refuse new generations, drain admitted work, then offload the model and its adapters."""
+    def sleep(self, *, abort_inflight: bool = False) -> None:
+        """Refuse new generations, drain or abort admitted work, then offload the model and its adapters."""
         with self._power_lock:
             with self._batch_ready:
                 if self._power_state == "asleep":
                     return
                 self._power_state = "paused"
+                self._abort_inflight = abort_inflight
+                if abort_inflight:
+                    # Fail queued rows immediately so /sleep never stalls behind abandoned requests.
+                    sleep_err = HTTPException(503, "Rollout server is sleeping; call POST /wake before retrying.")
+                    for queue in self._pending.values():
+                        while queue:
+                            queued_row, _ = queue.popleft()
+                            if not queued_row.result.done():
+                                queued_row.result.set_exception(sleep_err)
+                    self._pending.clear()
                 self._batch_ready.notify_all()
                 # Never hold the model lock while a worker still needs to forward.
                 self._batch_ready.wait_for(lambda: not self._batch_running and not self._in_use)
+                self._abort_inflight = False
             with self._lock:
                 model = self.base if self._peft is None else self._peft
                 self._decoder = None
@@ -744,13 +758,13 @@ class RolloutServer:
             # No compatible slot on the PEFT model.
             return
 
-        # Release any existing static cache + CUDA graph pool before allocating the replacement decoder.
-        if self._decoder is not None:
-            self._decoder = None
-            if self.base.device.type == "cuda":
-                gc.collect()
-                with torch.cuda.device(self.base.device):
-                    torch.cuda.empty_cache()
+        # Unconditionally release any previous static cache + CUDA graph pool before allocating the replacement
+        # (e.g. _install_adapter clears self._decoder before calling warm_decode).
+        self._decoder = None
+        if self.base.device.type == "cuda":
+            gc.collect()
+            with torch.cuda.device(self.base.device):
+                torch.cuda.empty_cache()
 
         ids = torch.zeros((1, 1), device=self.base.device, dtype=torch.long)
         try:
@@ -760,6 +774,9 @@ class RolloutServer:
             )
         except (RuntimeError, ValueError):
             self._decoder = None
+            if self.settings.require_compile_decode:
+                logger.error("Compiled decode warmup failed with --require-compile-decode enabled.", exc_info=True)
+                raise
             logger.warning("Could not warm compiled decode; using eager decode.", exc_info=True)
         else:
             logger.info("Warmed decode buckets %s", buckets)
@@ -1155,6 +1172,13 @@ class RolloutServer:
 
         batch = prefill(rows)
         while batch is not None:
+            if self._abort_inflight:
+                sleep_err = HTTPException(503, "Rollout server is sleeping; call POST /wake before retrying.")
+                for state in batch.states:
+                    if not state.row.result.done():
+                        state.row.result.set_exception(sleep_err)
+                batch.states.clear()
+                break
             free_slots = self.settings.max_batch_size - len(batch.states)
             if (
                 refill is not None
@@ -1267,7 +1291,7 @@ def build_app(server: RolloutServer) -> FastAPI:
 
     @app.post("/sleep")
     def sleep(request: SleepRequest | None = None) -> dict[str, str]:
-        server.sleep()
+        server.sleep(abort_inflight=bool(request and request.abort_inflight))
         return {"status": "ok"}
 
     @app.post("/wake")
@@ -1414,6 +1438,11 @@ def main() -> None:
     parser.add_argument("--batch-wait-ms", type=float, default=defaults.batch_wait_ms)
     parser.add_argument("--compile-decode", action="store_true", help="Capture bucketed Inkling-2-Mini decode.")
     parser.add_argument("--compile-decode-buckets", nargs="+", type=int, default=defaults.compile_decode_buckets)
+    parser.add_argument(
+        "--require-compile-decode",
+        action="store_true",
+        help="Fail instead of falling back to eager decode if compiled decode warmup fails.",
+    )
     args = vars(parser.parse_args())
     host, port = args.pop("host"), args.pop("port")
     for bound in ("max_model_len", "max_lora_rank", "max_loras", "max_cpu_loras"):

@@ -1,13 +1,65 @@
 """Capture bucketed Inkling-2-Mini decode against persistent model and cache tensors."""
 
 import torch
+import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear
 from torch.fx.experimental.proxy_tensor import make_fx
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from scripts.inference.inkling2_rollout_cache import StaticDecodeCache
 
 DEFAULT_DECODE_BUCKETS = (1, 4, 8, 16, 24, 32)
 ACTIVE_ADAPTER = "__rollout_decode__"
+GQA_DECODE_ATTN = "inkling2_gqa_decode"
+
+
+def _gqa_decode_attention_forward(
+    module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    position_bias: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    **kwargs,
+):
+    """Zero-copy GQA decode attention: views query heads as [B, H_kv, G*Q, D] to avoid repeat_kv KV copies."""
+    groups = getattr(module, "num_key_value_groups", 1)
+    if groups > 1:
+        b, h_kv, k_len, head_dim = key.shape
+        q_len = query.shape[2]
+        q_grouped = query.reshape(b, h_kv, groups * q_len, head_dim)
+        attn_weights = torch.matmul(q_grouped, key.transpose(-2, -1)) * scaling
+        attn_weights = attn_weights.reshape(b, h_kv * groups, q_len, k_len)
+    else:
+        attn_weights = torch.matmul(query, key.transpose(-2, -1)) * scaling
+
+    if position_bias is not None:
+        attn_weights = attn_weights + position_bias
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    if sinks is not None:
+        combined_logits = torch.cat([attn_weights, sinks], dim=-1).float()
+        attn_weights = F.softmax(combined_logits, dim=-1)[..., :-1].to(query.dtype)
+    else:
+        attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = F.dropout(attn_weights, p=dropout, training=module.training)
+
+    if groups > 1:
+        b, h_kv, k_len, head_dim = key.shape
+        q_len = query.shape[2]
+        attn_weights_grouped = attn_weights.reshape(b, h_kv, groups * q_len, k_len)
+        attn_output = torch.matmul(attn_weights_grouped, value)
+        attn_output = attn_output.reshape(b, h_kv * groups, q_len, head_dim).transpose(1, 2).contiguous()
+    else:
+        attn_output = torch.matmul(attn_weights, value).transpose(1, 2).contiguous()
+    return attn_output, attn_weights
+
+
+ALL_ATTENTION_FUNCTIONS.register(GQA_DECODE_ATTN, _gqa_decode_attention_forward)
 
 
 class DecodeAdapter:
@@ -129,8 +181,8 @@ class BucketedDecode:
                 pool = torch.cuda.graph_pool_handle()
         captured: dict[int, _Bucket] = {}
         try:
-            # Flex prefill stays on its usual path. Cached decode already uses eager attention.
-            config._attn_implementation = "eager"
+            # Flex prefill stays on its usual path. Cached decode uses zero-copy GQA attention (no repeat_kv).
+            config._attn_implementation = GQA_DECODE_ATTN
             # Capture largest bucket first into one shared CUDA graph pool so scratch allocations are reused.
             for size in reversed(ordered):
                 config._experts_implementation = experts_for_bucket(size)

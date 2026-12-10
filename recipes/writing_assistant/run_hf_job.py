@@ -546,6 +546,8 @@ def run_job(args: argparse.Namespace) -> int:
         server_cmd.extend(["--pad-token", str(pad_token)])
     if args.compile_decode:
         server_cmd.append("--compile-decode")
+        if args.colocated_single_gpu:
+            server_cmd.append("--require-compile-decode")
     if args.compile_decode_buckets:
         server_cmd.extend(["--compile-decode-buckets", *(str(b) for b in args.compile_decode_buckets)])
     if args.max_model_len is not None:

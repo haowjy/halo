@@ -195,18 +195,29 @@ class AsyncRolloutMixin:
         def send_all() -> None:
             for url in urls:
                 target = f"{url.rstrip('/')}{endpoint}"
-                try:
-                    kwargs: dict[str, Any] = {"timeout": timeout}
-                    if payload is not None:
-                        kwargs["json"] = payload
-                    resp = requests.post(target, **kwargs)
-                    resp.raise_for_status()
-                except requests.exceptions.HTTPError as exc:
-                    status = exc.response.status_code if exc.response is not None else "?"
-                    body = exc.response.text[:500] if exc.response is not None else ""
-                    raise RuntimeError(f"Rollout server {target} returned HTTP {status}: {body}") from exc
-                except requests.exceptions.RequestException as exc:
-                    raise RuntimeError(f"Rollout server {target} request failed: {exc}") from exc
+                last_exc: Exception | None = None
+                for attempt, delay_s in enumerate((0.0, 2.0, 5.0), start=1):
+                    if delay_s:
+                        time.sleep(delay_s)
+                    try:
+                        kwargs: dict[str, Any] = {"timeout": timeout}
+                        if payload is not None:
+                            kwargs["json"] = payload
+                        resp = requests.post(target, **kwargs)
+                        resp.raise_for_status()
+                        last_exc = None
+                        break
+                    except requests.exceptions.HTTPError as exc:
+                        status = exc.response.status_code if exc.response is not None else "?"
+                        body = exc.response.text[:500] if exc.response is not None else ""
+                        raise RuntimeError(f"Rollout server {target} returned HTTP {status}: {body}") from exc
+                    except requests.exceptions.RequestException as exc:
+                        last_exc = exc
+                        logger.warning(
+                            f"Colocated rollout server POST {endpoint} attempt {attempt}/3 failed: {exc}"
+                        )
+                if last_exc is not None:
+                    raise RuntimeError(f"Rollout server {target} request failed: {last_exc}") from last_exc
 
         rank0_verdict(send_all, f"Colocated rollout server POST {endpoint}")
 
@@ -217,14 +228,6 @@ class AsyncRolloutMixin:
         if self._trainer_model_offloaded and not self._colocated_rollout_asleep:
             return
         self._offload_trainer_model()
-        device = self._trainer_model_device or self._resolve_trainer_model_device()
-        if device.type == "cuda":
-            gc.collect()
-            with torch.cuda.device(device):
-                torch.cuda.empty_cache()
-                alloc_gb = torch.cuda.memory_allocated(device) / (1024**3)
-                res_gb = torch.cuda.memory_reserved(device) / (1024**3)
-            logger.info(f"Offloaded trainer model to CPU: cuda allocated={alloc_gb:.2f} GiB reserved={res_gb:.2f} GiB")
         self._post_rollout_power("/wake")
         self._colocated_rollout_asleep = False
 
@@ -233,7 +236,7 @@ class AsyncRolloutMixin:
         if not self._colocated_rollout_sleep_active:
             return
         if not self._colocated_rollout_asleep:
-            self._post_rollout_power("/sleep", payload={"level": 1})
+            self._post_rollout_power("/sleep", payload={"level": 1, "abort_inflight": True})
             self._colocated_rollout_asleep = True
         self._reload_trainer_model()
 
@@ -796,7 +799,7 @@ class AsyncRolloutMixin:
             can_reload = True
             if self._colocated_rollout_sleep_active and not self._colocated_rollout_asleep:
                 try:
-                    self._post_rollout_power("/sleep", payload={"level": 1})
+                    self._post_rollout_power("/sleep", payload={"level": 1, "abort_inflight": True})
                     self._colocated_rollout_asleep = True
                 except Exception as exc:  # teardown must not mask the run's own outcome
                     logger.warning(f"Error sleeping colocated rollout server during cleanup: {exc}")
