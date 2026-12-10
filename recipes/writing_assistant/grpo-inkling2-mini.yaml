@@ -20,7 +20,17 @@ environment_kwargs:
   max_observation_chars: 24000
   max_length_cutoff_recoveries: 2
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
-  reasoning_effort: random  # Native env-GRPO effort steer; draws low (0.2) / medium (0.7) / high (0.9) once per GRPO group
+  reasoning_effort: random  # Draw a level uniformly once per GRPO group.
+  reasoning_effort_profiles:
+    low:
+      reasoning_budget: 8000
+      reasoning_price: 0.01
+    medium:
+      reasoning_budget: 16000
+      reasoning_price: 0.01
+    high:
+      reasoning_budget: 32000
+      reasoning_price: 0.01
   compaction_context_window: 16384
   compaction_reserve_tokens: 6144
   compaction_keep_recent_tokens: 8192
@@ -157,8 +167,8 @@ rollout_server_url: http://localhost:8000
 rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
-rollout_max_episode_tokens: 24576
-rollout_max_tokens: 4096
+rollout_max_episode_tokens: 131072
+rollout_max_tokens: 16384
 # Size for about 4.9 output tokens/s per stream on one H200.
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
@@ -184,8 +194,8 @@ gradient_accumulation_steps: 8
 # packing relaxes past 16,384 into ~24k-token bins when a round needs >8 bins,
 # exceeding the ~18.6k EP1 H200 memory ceiling. Unpacked 1-row micro-batches stay
 # strictly <= max_train_row_tokens and are hidden behind prefetch during rollouts.
-# Drop prompt-plus-completion rows above the EP1 H200 training budget.
-max_train_row_tokens: 16384
+# Keep the EP1 H200 training cap as close to 16,384 as Halo allows: it must exceed rollout_max_tokens.
+max_train_row_tokens: 16385
 learning_rate: 5.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true

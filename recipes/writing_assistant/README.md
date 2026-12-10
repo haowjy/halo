@@ -69,13 +69,15 @@ DIST_NCCL_TIMEOUT_MINUTES=105 CUDA_VISIBLE_DEVICES=0 python -m recipes.writing_a
 Rank-32 LoRA trains the text tower's 96 q/k/v/o projections. The attention gate,
 experts, routers, loop controllers, and vision tower stay frozen. At EP1 the
 loader decodes the release's quantized experts to BF16; budget memory for
-the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
-and 24,576 per episode, and truncates individual tool observations at 24,000
-characters (`max_observation_chars: 24000`). The rollout timeouts allow 3,600
-seconds per request and 5,400 seconds per episode at about 4.9 output tokens
-per second per stream. Set `DIST_NCCL_TIMEOUT_MINUTES=105` when launching the
-trainer to leave 15 minutes between the episode deadline and the collective
-watchdog.
+the decoded weights. The recipe caps sampled output at 16,384 tokens per turn
+and 131,072 per episode, and truncates individual tool observations at 24,000
+characters (`max_observation_chars: 24000`). The low, medium and high effort
+profiles set episode reasoning budgets of 8,000, 16,000 and 32,000 tokens,
+respectively. The reward penalty rate is 0.01 per 1,000 excess reasoning
+tokens. These thresholds do not cap generation. The 3,600-second request and
+5,400-second episode deadlines can bind before the token caps. Set
+`DIST_NCCL_TIMEOUT_MINUTES=105` when launching the trainer to leave 15 minutes
+between the episode deadline and the collective watchdog.
 
 One trainer rank collects two groups of four episodes per step and
 prefetches one round. A single tied group can be dropped without emptying
@@ -85,11 +87,12 @@ compaction, falling back to deterministic beats if a compaction request would
 exceed the 16,384-token window or the episode's final turn) and keeps up to
 8,192 recent tokens without splitting tool calls from their replies or
 compacting away the newest turn. The EP1 H200 trainer drops turn rows whose
-prompt and completion total over 16,384 tokens and leaves
-`packed_microbatch_tokens` unset so each micro-batch forwards a single turn
-row (strictly ≤ 16,384 tokens); packing would relax past the budget into
-~24k-token bins when eight multi-turn episodes exceed eight bins, while
-unpacked backward passes are hidden behind rollout prefetch.
+prompt and completion total over 16,385 tokens (Halo requires the training
+cap to exceed the turn output cap). A cap-length completion with more than
+one prompt token cannot train. The recipe leaves `packed_microbatch_tokens`
+unset so each micro-batch forwards a single turn row; packing would relax
+past the budget into ~24k-token bins when eight multi-turn episodes exceed
+eight bins. Rollout prefetch overlaps backward passes.
 
 Active rewards and external dependencies in `grpo-inkling2-mini.yaml`:
 - **Environment reward + CPU MELD shaping** (`meld_weight: 0.08`): downloads

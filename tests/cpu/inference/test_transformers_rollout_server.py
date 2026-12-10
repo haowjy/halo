@@ -6,6 +6,7 @@ import socket
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from queue import Queue
 from threading import Barrier, Condition, Event, Thread
 from time import monotonic, sleep
@@ -37,12 +38,14 @@ from scripts.inference.transformers_rollout_server import (
     ChatRequest,
     Generation,
     LoadAdapterRequest,
+    RolloutServer,
     ServerSettings,
     build_app,
     load_server,
     parse_inkling_message,
 )
 from tests.common.flex_sliding import no_device_check
+from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 
@@ -327,14 +330,14 @@ def test_concurrent_chat_batches_match_unpadded_forwards(checkpoint, tmp_path, m
                             )
 
                 burst()
-                assert sizes == [5]
+                assert sizes == [4]
 
                 client.post(
                     "/v1/load_lora_adapter", json={"lora_name": "policy", "lora_path": str(adapter_path)}
                 ).raise_for_status()
                 bodies[1]["model"] = bodies[3]["model"] = "policy"
                 burst()
-                assert sorted(sizes) == [2, 3]
+                assert sizes == [2, 2]
         finally:
             server.should_exit = True
             thread.join(timeout=10)
@@ -356,7 +359,7 @@ def test_chat_returns_short_batch_leader_before_long_row(checkpoint, monkeypatch
 
     def block_third_step(_model, _args, kwargs):
         if kwargs["attention_mask"].shape[1] == 5:
-            assert kwargs["input_ids"].shape == (2, 1)
+            assert kwargs["input_ids"].shape == (1, 1)
             decoding.set()
             assert release_decode.wait(timeout=15)
             if fail_decode:
@@ -396,6 +399,93 @@ def test_chat_returns_short_batch_leader_before_long_row(checkpoint, monkeypatch
             assert len(long.result(timeout=5)) == 8
 
 
+@pytest.mark.parametrize(
+    ("attention", "long_width", "late_width"),
+    [("eager", 3, 20), (inkling2_relative_flex.INKLING2_RELATIVE_FLEX, 20, 2)],
+)
+@pytest.mark.parametrize(("dtype", "tolerance"), [("float32", 1e-4), ("bfloat16", 1e-2)])
+def test_inkling_continuous_batch_matches_single_row(
+    checkpoint, monkeypatch, attention, long_width, late_width, dtype, tolerance
+):
+    path, _ = checkpoint
+    settings = ServerSettings(model=str(path), dtype=dtype, device="cpu", max_batch_size=2, batch_wait_ms=1000)
+    rollout = load_server(settings)
+    excite_messages(rollout.base)
+    if attention != "eager":
+        inkling2_relative_flex.register_inkling2_relative_flex()
+        monkeypatch.setattr(flex_attention_module, "_validate_device", no_device_check)
+        monkeypatch.setattr(flex_attention_module, "_FLEX_ATTENTION_DISABLE_COMPILE_DEBUG", True)
+        monkeypatch.setattr(inkling2_relative_flex, "_compiled_flex", flex_attention_module.flex_attention)
+        monkeypatch.setattr(inkling2_relative_flex, "_compiled_block_mask", flex_attention_module.create_block_mask)
+    rollout.base.config._attn_implementation = attention
+    for module in rollout.base.modules():
+        if hasattr(module, "log_scaling_n_floor"):
+            module.log_scaling_n_floor = 1  # Make a physical-for-logical position swap observable.
+
+    def request(word, width, budget):
+        return ChatRequest(
+            messages=[{"role": "user", "content": " ".join([word] * width)}],
+            max_tokens=budget,
+            temperature=0,
+            repetition_penalty=1.3,
+            ignore_eos=True,
+            return_token_ids=True,
+        )
+
+    short, long, late = (
+        request("The", long_width + 1, 1),
+        request("France", long_width, 7),
+        request("Paris", late_width, 9),
+    )
+    single = RolloutServer(replace(settings, max_batch_size=1), rollout.base, rollout.tokenizer)
+    expected = [single.chat(row)["choices"][0] for row in (short, long, late)]
+
+    admitted = Queue()
+    decoding, release_decode = Event(), Event()
+    forwards = []
+
+    class AdmissionSignal(Condition):
+        def notify(self, n=1):
+            super().notify(n)
+            admitted.put(None)
+
+    def trace_forward(_model, _args, kwargs):
+        forwards.append((kwargs["cache"] is not None, *kwargs["input_ids"].shape, kwargs["attention_mask"].size(-1)))
+        if len(forwards) == 2:
+            decoding.set()
+            assert release_decode.wait(timeout=10)
+
+    monkeypatch.setattr(rollout, "_batch_ready", AdmissionSignal())
+    rollout.base.register_forward_pre_hook(trace_forward, with_kwargs=True)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        short_result = executor.submit(rollout.chat, short)
+        try:
+            admitted.get(timeout=5)
+            long_result = executor.submit(rollout.chat, long)
+            admitted.get(timeout=5)
+            assert decoding.wait(timeout=5)
+            assert short_result.result(timeout=5)["choices"][0]["token_ids"] == expected[0]["token_ids"]
+            late_result = executor.submit(rollout.chat, late)
+            admitted.get(timeout=5)
+        finally:
+            release_decode.set()
+        actual = [future.result(timeout=10)["choices"][0] for future in (short_result, long_result, late_result)]
+
+    assert forwards[:4] == [
+        (False, 2, long_width + 1, long_width + 1),
+        (True, 1, 1, long_width + 1),  # Evict the widest row and trim its left padding.
+        (False, 1, late_width, late_width),
+        (True, 2, 1, max(long_width + 2, late_width + 1)),
+    ]
+    assert forwards[-1] == (True, 1, 1, late_width + 8)
+    for got, want in zip(actual, expected, strict=True):
+        assert got["token_ids"] == want["token_ids"]
+        assert got["finish_reason"] == want["finish_reason"]
+        actual_scores = [entry["logprob"] for entry in got["logprobs"]["content"]]
+        expected_scores = [entry["logprob"] for entry in want["logprobs"]["content"]]
+        assert max(abs(a - b) for a, b in zip(actual_scores, expected_scores, strict=True)) < tolerance
+
+
 def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
     path, model = checkpoint
     adapter_path = tmp_path / "adapter"
@@ -421,14 +511,14 @@ def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
             super().notify(n)
             admitted.put(None)
 
-    def generate(model, rows, on_row_done):
+    def generate(model, rows, refill, telemetry):
         prompts = [row.prompt for row in rows]
         batches.append(prompts)
         if len(batches) == 1:
             decoding.set()
             assert release_decode.wait(timeout=5)
-        for i, ids in enumerate(prompts):
-            on_row_done(i, Generation(ids, "length", [-1.0] * len(ids), []))
+        for row in rows:
+            row.result.set_result(Generation(row.prompt, "length", [-1.0] * len(row.prompt), []))
 
     def submit(adapter, prompt):
         result = Future()

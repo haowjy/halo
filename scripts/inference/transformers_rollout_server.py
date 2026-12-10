@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import TIMEOUT_MAX, Condition, Lock, Thread
 from typing import Any, Literal
@@ -40,6 +40,7 @@ from transformers import (
     TopPLogitsWarper,
 )
 from transformers.core_model_loading import rename_source_key
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms
 from halo.distributed.expert_parallel.config import EPConfig
@@ -52,11 +53,13 @@ from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX,
 from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.introspection.config_access import get_config_field
+from scripts.inference.inkling2_rollout_cache import merge_rows, select_rows, supports_row_resize
 
 logger = logging.getLogger(__name__)
 
 _DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 _INSTANCE_ID = str(uuid4())
+_BATCH_SUMMARY_STEPS = 256
 _PEFT_PREFIX = "base_model.model."
 _INKLING_MESSAGE = "<|message_model|>"
 _INKLING_END = "<|end_message|>"
@@ -160,6 +163,7 @@ class DecodeRow:
     prompt: list[int]
     request: SamplingRequest
     top_logprobs: int | None
+    result: Future[Generation] = field(default_factory=Future)
 
 
 class RolloutSampler:
@@ -185,7 +189,7 @@ class RolloutSampler:
         if request.seed is not None and request.temperature:
             self._generator = torch.Generator(device=device).manual_seed(request.seed)
 
-    def sample(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+    def sample(self, input_ids: torch.Tensor | None, scores: torch.Tensor) -> torch.Tensor:
         scaled = scores.float() / self._temperature
         logits = self._filters(input_ids, scaled)
         if self._samples:
@@ -209,6 +213,153 @@ class RolloutSampler:
                 for token_row, logp_row in zip(torch.stack(ids).tolist(), torch.stack(values).tolist(), strict=True)
             ]
         return Generation(tokens, finish_reason, logprobs, candidates)
+
+
+@dataclass(slots=True)
+class _DecodeState:
+    row: DecodeRow
+    budget: int
+    stops: set[int]
+    sampler: RolloutSampler
+    history: torch.Tensor | None
+    generated: list[int] = field(default_factory=list)
+
+    @property
+    def length(self) -> int:
+        return len(self.row.prompt) + len(self.generated)
+
+    @property
+    def remaining(self) -> int:
+        return self.budget - len(self.generated)
+
+
+class _DecodeBatch:
+    def __init__(self, states: list[_DecodeState], device: torch.device, pad: int):
+        self.states: list[_DecodeState | None] = list(states)
+        self.end = max(state.length for state in states)
+        self.mask = self._build_mask(device)
+        self.input_ids = torch.tensor(
+            [[pad] * (self.end - state.length) + state.row.prompt for state in states], device=device
+        )
+        prompt_mask = self.mask[:, : self.end]
+        self.position_ids = (prompt_mask.cumsum(-1) - 1).masked_fill_(prompt_mask == 0, 1)
+        self.cache = None
+        self.pad = self.input_ids.new_full((1, 1), pad)
+        self.resizable = False
+
+    def advance(
+        self, model: PreTrainedModel | PeftModel, logits_kwargs: dict[str, int], *, allow_resize: bool
+    ) -> tuple[int, int]:
+        outputs = model(
+            input_ids=self.input_ids,
+            attention_mask=self.mask[:, : self.end],
+            position_ids=self.position_ids,
+            cache=self.cache,
+            use_cache=True,
+            return_dict=True,
+            **logits_kwargs,
+        )
+        if outputs.cache is None:
+            raise RuntimeError("Rollout model did not return a cache with use_cache=True.")
+        if self.cache is None and allow_resize:
+            self.resizable = supports_row_resize(outputs.cache)
+            if not self.resizable:
+                logger.warning("Using a static rollout batch: unsupported %s layout.", type(outputs.cache).__name__)
+        self.cache = outputs.cache
+
+        scores = outputs.logits[:, -1]
+        tokens = [
+            state.sampler.sample(
+                state.history[:, : state.length] if state.history is not None else None, scores[i : i + 1]
+            )
+            if state is not None
+            else self.pad
+            for i, state in enumerate(self.states)
+        ]
+        self.input_ids = torch.cat(tokens)
+        keep = []
+        survivors = []
+        completed = generated = 0
+        for i, (state, token) in enumerate(zip(self.states, self.input_ids.squeeze(-1).tolist(), strict=True)):
+            if state is None:
+                continue
+            generated += 1
+            state.generated.append(token)
+            stopped = token in state.stops
+            if stopped or not state.remaining:
+                state.row.result.set_result(state.sampler.finish(state.generated, "stop" if stopped else "length"))
+                self.states[i] = None
+                completed += 1
+            else:
+                if state.history is not None:
+                    state.history[:, state.length - 1 : state.length] = tokens[i]
+                keep.append(i)
+                survivors.append(state)
+
+        # The mask includes the sampled token for the next forward; the cache does not yet.
+        self.end += 1
+        self.position_ids = self.position_ids[:, -1:] + 1
+        if not keep:
+            self.states.clear()
+        elif self.resizable and completed:
+            self.states = survivors
+            self.end = max(state.length for state in survivors)
+            indices = self.input_ids.new_tensor(keep)
+            select_rows(self.cache, indices, self.end - 1)
+            self.input_ids = self.input_ids.index_select(0, indices)
+            self.position_ids = self.position_ids.index_select(0, indices)
+            self.mask = self._build_mask(self.input_ids.device)
+        return completed, generated
+
+    def merge(self, incoming: _DecodeBatch) -> None:
+        self.end = max(self.end, incoming.end)
+        merge_rows(self.cache, incoming.cache, self.end - 1)
+        self.states.extend(incoming.states)
+        self.input_ids = torch.cat((self.input_ids, incoming.input_ids))
+        self.position_ids = torch.cat((self.position_ids, incoming.position_ids))
+        self.mask = self._build_mask(self.input_ids.device)
+
+    def _build_mask(self, device: torch.device) -> torch.Tensor:
+        states = [state for state in self.states if state is not None]
+        remaining = max(state.remaining for state in states)
+        left_pads = torch.tensor([self.end - state.length for state in states], device=device)
+        return (torch.arange(self.end + remaining, device=device) >= left_pads[:, None]).long()
+
+
+@dataclass(slots=True)
+class _BatchTelemetry:
+    adapter: str
+    pending_count: Callable[[], int]
+    start: float = field(default_factory=time.time)
+    rows_served: int = 0
+    total_gen_tokens: int = 0
+    decode_steps: int = 0
+    prefill_steps: int = 0
+    active_rows: int = 0
+    queue_waits_s: list[float] = field(default_factory=list)
+
+    def log(self) -> None:
+        print(  # noqa: T201
+            json.dumps(
+                {
+                    "event": "batch",
+                    "t_start": round(self.start, 3),
+                    "t_end": round(time.time(), 3),
+                    "rows_served": self.rows_served,
+                    "total_gen_tokens": self.total_gen_tokens,
+                    "decode_steps": self.decode_steps,
+                    "prefill_steps": self.prefill_steps,
+                    "mean_active_batch": self.active_rows / self.decode_steps if self.decode_steps else 0.0,
+                    "queue_waits_s": self.queue_waits_s,
+                    "adapter": self.adapter,
+                    "pending_left": self.pending_count(),
+                }
+            ),
+            flush=True,
+        )
+        self.start = time.time()
+        self.rows_served = self.total_gen_tokens = self.decode_steps = self.prefill_steps = self.active_rows = 0
+        self.queue_waits_s.clear()
 
 
 def parse_inkling_message(text: str, *, parse_tools: bool = True, parse_reasoning: bool = True) -> dict[str, Any]:
@@ -326,7 +477,7 @@ class RolloutServer:
         self._lock = Lock()
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
-        self._pending: defaultdict[str, deque[tuple[DecodeRow, Future[Generation], float]]] = defaultdict(deque)
+        self._pending: defaultdict[str, deque[tuple[DecodeRow, float]]] = defaultdict(deque)
         self._batch_running = False
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
@@ -482,7 +633,9 @@ class RolloutServer:
                             if request.seed is not None
                             else request
                         )
-                        results.extend(self._generate(model, [DecodeRow(ids, sampling, sampling.logprobs)]))
+                        row = DecodeRow(ids, sampling, sampling.logprobs)
+                        self._generate(model, [row])
+                        results.append(row.result.result())
         choices.extend(
             self._completion_choice(result, i, request.logprobs is not None) for i, result in enumerate(results)
         )
@@ -548,70 +701,40 @@ class RolloutServer:
         if any(not 0 <= token < self._vocab_size for token in ids):
             raise HTTPException(400, f"Prompt token IDs must be in [0, {self._vocab_size}).")
 
-    @staticmethod
-    def _log_batch(
-        *,
-        t_start: float,
-        t_end: float,
-        rows: list[DecodeRow],
-        generations: list[Generation],
-        queue_waits_s: list[float],
-        adapter: str,
-        pending_left: int,
-    ) -> None:
-        gen_lens = [len(gen.ids) for gen in generations]
-        prompt_width = max((len(row.prompt) for row in rows), default=0)
-        print(  # noqa: T201
-            json.dumps(
-                {
-                    "event": "batch",
-                    "t_start": round(t_start, 3),
-                    "t_end": round(t_end, 3),
-                    "rows": len(rows),
-                    "prompt_width": prompt_width,
-                    "gen_lens": gen_lens,
-                    "steps": max(gen_lens, default=0),
-                    "queue_waits_s": queue_waits_s,
-                    "adapter": adapter,
-                    "pending_left": pending_left,
-                }
-            ),
-            flush=True,
-        )
-
     def _generate_chat(self, name: str, row: DecodeRow) -> Generation:
-        size = self.settings.max_batch_size
-        if size == 1:
-            t_start = time.time()
-            with self._using_model(name) as model:
-                generations = self._generate(model, [row])
-            t_end = time.time()
-            self._log_batch(
-                t_start=t_start,
-                t_end=t_end,
-                rows=[row],
-                generations=generations,
-                queue_waits_s=[0.0],
-                adapter=name,
-                pending_left=0,
-            )
-            return generations[0]
-
-        result: Future[Generation] = Future()
         enqueued_at = time.monotonic()
         with self._batch_ready:
             if not self._batch_running:
-                # The first request must also be free to return before the batch ends.
                 Thread(target=self._drain_chat_batches, daemon=True).start()
                 self._batch_running = True
-            self._pending[name].append((row, result, enqueued_at))
+            self._pending[name].append((row, enqueued_at))
             self._batch_ready.notify()
-        return result.result()
+        return row.result.result()
 
     def _drain_chat_batches(self) -> None:
         size = self.settings.max_batch_size
         wait = self.settings.batch_wait_ms / 1000
-        batch: list[tuple[DecodeRow, Future[Generation], float]] = []
+        in_flight: set[Future[Generation]] = set()
+
+        def pending_count() -> int:
+            with self._batch_ready:
+                return sum(len(queue) for queue in self._pending.values())
+
+        def take_rows(count: int) -> list[DecodeRow]:
+            rows = []
+            with self._batch_ready:
+                if queue := self._pending.get(target):
+                    now = time.monotonic()
+                    for _ in range(min(count, len(queue))):
+                        row, enqueued_at = queue.popleft()
+                        in_flight.add(row.result)
+                        row.result.add_done_callback(in_flight.discard)
+                        telemetry.queue_waits_s.append(round(now - enqueued_at, 4))
+                        rows.append(row)
+                    if not queue:
+                        del self._pending[target]
+            return rows
+
         try:
             while True:
                 with self._batch_ready:
@@ -623,133 +746,101 @@ class RolloutServer:
                     queue = self._pending[target]
                     if wait:
                         self._batch_ready.wait_for(lambda queue=queue: len(queue) >= size, timeout=wait)
-                    for _ in range(min(size, len(queue))):
-                        batch.append(queue.popleft())
-                    if not queue:
-                        del self._pending[target]
 
+                telemetry = _BatchTelemetry(target, pending_count)
+                rows = take_rows(size)
                 try:
-                    rows, futures, enqueued_times = zip(*batch, strict=True)
                     with self._using_model(target) as model:
-                        t_start = time.time()
-                        now_mono = time.monotonic()
-                        queue_waits_s = [round(max(0.0, now_mono - enq), 4) for enq in enqueued_times]
-                        generations = self._generate(
-                            model, list(rows), on_row_done=lambda i, gen, futures=futures: futures[i].set_result(gen)
-                        )
-                        t_end = time.time()
-                    with self._batch_ready:
-                        pending_left = sum(len(q) for q in self._pending.values())
-                    self._log_batch(
-                        t_start=t_start,
-                        t_end=t_end,
-                        rows=list(rows),
-                        generations=generations,
-                        queue_waits_s=queue_waits_s,
-                        adapter=target,
-                        pending_left=pending_left,
-                    )
+                        self._generate(model, rows, take_rows, telemetry)
+                    if telemetry.queue_waits_s or telemetry.rows_served:
+                        telemetry.log()
                 except Exception as exc:
-                    for _, future, _ in batch:
-                        if not future.done():
-                            future.set_exception(exc)
-                batch.clear()
+                    for future in tuple(in_flight):
+                        future.set_exception(exc)
         except BaseException as exc:
             with self._batch_ready:
                 pending, self._pending = self._pending, defaultdict(deque)
                 self._batch_running = False
-            for remaining in (batch, *pending.values()):
-                for _, future, _ in remaining:
-                    if not future.done():
-                        future.set_exception(exc)
+            for future in tuple(in_flight):
+                future.set_exception(exc)
+            for queue in pending.values():
+                for row, _ in queue:
+                    row.result.set_exception(exc)
             raise
 
     def _generate(
         self,
         model: PreTrainedModel | PeftModel,
         rows: list[DecodeRow],
-        on_row_done: Callable[[int, Generation], None] | None = None,
-    ) -> list[Generation]:
-        budgets = [min(row.request.max_tokens, self.settings.max_model_len - len(row.prompt)) for row in rows]
-        results: dict[int, Generation] = {}
-
-        def complete(i: int, generation: Generation) -> None:
-            results[i] = generation
-            if on_row_done is not None:
-                on_row_done(i, generation)
-
+        refill: Callable[[int], list[DecodeRow]] | None = None,
+        telemetry: _BatchTelemetry | None = None,
+    ) -> None:
         device = self.base.device
-        active: dict[int, RolloutSampler] = {}
-        for i, (row, budget) in enumerate(zip(rows, budgets, strict=True)):
-            if budget:
-                active[i] = RolloutSampler(row.request, row.top_logprobs, device)
-            else:
-                complete(i, Generation([], "length", [], []))
-        if not active:
-            return list(results.values())
-
-        stops = [
-            set(row.request.stop_token_ids or ()) | (set() if row.request.ignore_eos else self._eos_token_ids)
-            for row in rows
-        ]
-        prompt_width = max(len(row.prompt) for row in rows)
-        left_pads = [prompt_width - len(row.prompt) for row in rows]
-        pad = self.tokenizer.pad_token_id
-        if pad is None:
-            pad = 0
-        capacity = prompt_width + max(budgets)
-        ids = torch.empty((len(rows), capacity), device=device, dtype=torch.long)
-        ids[:, :prompt_width] = torch.tensor(
-            [[pad] * left + row.prompt for left, row in zip(left_pads, rows, strict=True)], device=device
-        )
-        mask = torch.ones_like(ids)
-        mask[:, :prompt_width] = torch.tensor(
-            [[0] * left + [1] * (prompt_width - left) for left in left_pads], device=device
-        )
-        input_ids = ids[:, :prompt_width].contiguous()
-        prompt_mask = mask[:, :prompt_width]
-        position_ids = (prompt_mask.cumsum(-1) - 1).masked_fill_(prompt_mask == 0, 1)
-        cache = None
+        pad = self.tokenizer.pad_token_id or 0
         logits_kwargs = {"logits_to_keep": 1} if self.base._supports_logits_to_keep() else {}
-        pad_input = ids.new_full((1, 1), pad)
-        generated: list[list[int]] = [[] for _ in rows]
+        # The cache shapes alone do not guarantee that a model's attention survives shifting KV offsets.
+        allow_resize = (
+            refill is not None
+            and self.settings.max_batch_size > 1
+            and isinstance(self.base.config.get_text_config(decoder=True), Inkling2LoopTextConfig)
+        )
 
-        for end in range(prompt_width, capacity):
-            outputs = model(
-                input_ids=input_ids,
-                attention_mask=mask[:, :end],
-                position_ids=position_ids,
-                cache=cache,
-                use_cache=True,
-                return_dict=True,
-                **logits_kwargs,
-            )
-            cache = outputs.cache
-            if cache is None:
-                raise RuntimeError("Rollout model did not return a cache with use_cache=True.")
-            scores = outputs.logits[:, -1]
+        def advance(batch: _DecodeBatch) -> None:
+            prefill = batch.cache is None
+            finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
+            if telemetry is not None:
+                telemetry.rows_served += finished
+                telemetry.total_gen_tokens += generated
+                if prefill:
+                    telemetry.prefill_steps += 1
+                else:
+                    telemetry.decode_steps += 1
+                    telemetry.active_rows += generated
 
-            # Keep the cache rectangular, but don't sample or score rows that have finished.
-            tokens = [pad_input] * len(rows)
-            for i, sampler in active.items():
-                tokens[i] = sampler.sample(ids[i : i + 1, left_pads[i] : end], scores[i : i + 1])
-            input_ids = torch.cat(tokens)
-            step = end - prompt_width + 1
-            for i, token in enumerate(input_ids.squeeze(-1).tolist()):
-                if i not in active:
+        def prefill(rows: list[DecodeRow]) -> _DecodeBatch | None:
+            states = []
+            for row in rows:
+                budget = min(row.request.max_tokens, self.settings.max_model_len - len(row.prompt))
+                if not budget:
+                    row.result.set_result(Generation([], "length", [], []))
+                    if telemetry is not None:
+                        telemetry.rows_served += 1
                     continue
-                generated[i].append(token)
-                stopped = token in stops[i]
-                if stopped or step == budgets[i]:
-                    sampler = active.pop(i)
-                    complete(i, sampler.finish(generated[i], "stop" if stopped else "length"))
-            if not active:
-                break
+                stops = set(row.request.stop_token_ids or ())
+                if not row.request.ignore_eos:
+                    stops |= self._eos_token_ids
+                history = None
+                if row.request.repetition_penalty != 1:
+                    history = torch.empty((1, len(row.prompt) + budget), device=device, dtype=torch.long)
+                    history[0, : len(row.prompt)] = torch.tensor(row.prompt, device=device)
+                sampler = RolloutSampler(row.request, row.top_logprobs, device)
+                states.append(_DecodeState(row, budget, stops, sampler, history))
+            if states:
+                batch = _DecodeBatch(states, device, pad)
+                advance(batch)
+                if batch.states:
+                    return batch
+            return None
 
-            ids[:, end : end + 1] = input_ids
-            position_ids = position_ids[:, -1:] + 1
-
-        return [results[i] for i in range(len(rows))]
+        batch = prefill(rows)
+        parked = None
+        while batch is not None:
+            if refill is not None and batch.resizable and parked is None:
+                slots = self.settings.max_batch_size - len(batch.states)
+                if slots and (waiting := refill(slots)):
+                    incoming = prefill(waiting)
+                    if incoming is not None:
+                        if incoming.resizable:
+                            batch.merge(incoming)
+                        else:
+                            # Keep the prefill and its sampled token; finish this cohort separately.
+                            parked = incoming
+                        del incoming
+            advance(batch)
+            if telemetry is not None and telemetry.prefill_steps + telemetry.decode_steps >= _BATCH_SUMMARY_STEPS:
+                telemetry.log()
+            if not batch.states:
+                batch, parked = parked, None
 
     def _score_prompt(self, model: PreTrainedModel | PeftModel, prompt: list[int]) -> list[dict | None]:
         ids = torch.tensor([prompt], device=self.base.device)

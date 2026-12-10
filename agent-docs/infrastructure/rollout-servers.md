@@ -62,6 +62,13 @@ trainer and can rescore prompt tokens. Reasoning caps, candidate log-probs for s
 LoRA, and routing replay are not supported. Keep the server on a trusted network: the adapter load
 route reads directories on the server's filesystem.
 
+With `--max-batch-size` above 1, Inkling-2-Mini chat evicts finished rows and
+prefills queued requests for the same adapter between decode steps. Other
+adapters wait for that batch to finish. Unrecognized cache layouts keep the
+static batch. The server emits JSON `batch` summaries with prefill and decode
+step counts, mean active rows per decode step, tokens generated, and queue
+waits. Use GPU telemetry to measure utilization.
+
 ## Weight sync
 
 Both engines receive the **full model** every sync, a merged LoRA included, unless a LoRA run serves its

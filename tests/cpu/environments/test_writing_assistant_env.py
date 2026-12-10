@@ -30,7 +30,7 @@ from halo.rewards.scorers import judge
 from recipes.writing_assistant import train
 from recipes.writing_assistant.compaction import Compaction, schema_tokens
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, export_world, order_jsonl_longest_first
-from recipes.writing_assistant.env import register_writing_assistant
+from recipes.writing_assistant.env import WritingAssistantEnv, register_writing_assistant
 from recipes.writing_assistant.live_author import LiveAuthorSession, _priority_paths
 from tests.cpu.config.test_examples_parse import parsed_field, parser_for
 
@@ -619,9 +619,16 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") is None
-    assert parsed_field(parsed, "max_train_row_tokens") == 16384
+    assert parsed_field(parsed, "max_train_row_tokens") == 16385
     assert parsed_field(parsed, "gradient_accumulation_steps") == 8
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
+    assert (rollout.max_tokens, rollout.max_episode_tokens) == (16384, 131072)
+    env = WritingAssistantEnv(**parsed_field(parsed, "environment_kwargs"))
+    assert {level: env.reasoning_terms_for_effort(level) for level in ("low", "medium", "high")} == {
+        "low": (8000, 0.01),
+        "medium": (16000, 0.01),
+        "high": (32000, 0.01),
+    }
     assert rollout.request_timeout == 3600
     assert rollout.episode_timeout == 5400
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
