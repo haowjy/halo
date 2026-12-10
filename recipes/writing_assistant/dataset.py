@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -34,13 +35,24 @@ def workspace_only[T](entries: dict[str, T]) -> dict[str, T]:
 
 
 def row_length_key(row: Mapping[str, Any]) -> tuple[int, int]:
-    """Sort key for longest-first ordering: expected rollout tokens (fallback: files chars // 4), then files chars."""
+    """Sort key for longest-first ordering: expected peak/rollout tokens (fallback: files chars // 4), then files chars."""
     task = row.get("task")
     if isinstance(task, str):
         task = json.loads(task)
     payload = task.get("payload") if isinstance(task, Mapping) else None
     ctx = payload.get("context_estimate") if isinstance(payload, Mapping) else None
-    expected = ctx.get("expected_rollout_tokens") if isinstance(ctx, Mapping) else None
+    if not isinstance(ctx, Mapping):
+        initial_state = row.get("initial_state")
+        if isinstance(initial_state, str) and initial_state.startswith("{"):
+            with contextlib.suppress(ValueError):
+                initial_state = json.loads(initial_state)
+        if isinstance(initial_state, Mapping):
+            ctx = initial_state.get("context_estimate")
+    expected = None
+    if isinstance(ctx, Mapping):
+        expected = ctx.get("expected_peak_tokens")
+        if expected is None:
+            expected = ctx.get("expected_rollout_tokens")
     files = row.get("files")
     if isinstance(files, str):
         files = json.loads(files)
@@ -154,7 +166,7 @@ def main() -> None:
     parser.add_argument(
         "--order-longest-first",
         action="store_true",
-        help="Sort exported rows descending by context_estimate.expected_rollout_tokens (fallback: files char length).",
+        help="Sort exported rows descending by context_estimate.expected_peak_tokens (fallback: expected_rollout_tokens, then files char length).",
     )
     args = parser.parse_args()
     if args.input is not None:

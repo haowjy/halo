@@ -11,8 +11,10 @@ finite logits.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as dt
+import json
 import os
 import signal
 import subprocess
@@ -26,6 +28,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - optional host telemetry dependency
+    psutil = None
 
 DEFAULT_CONFIG = Path("recipes/writing_assistant/grpo-inkling2-mini.yaml")
 DEFAULT_TELEMETRY_INTERVAL_S = 5.0
@@ -129,6 +136,89 @@ def _query_nvidia_smi() -> list[tuple[str, float, str, str, str]]:
     return rows
 
 
+def _query_host_metrics() -> tuple[float, float, float]:
+    """Return (load1, cpu_pct, ram_used_gib); falls back gracefully when psutil is absent."""
+    try:
+        load1 = float(os.getloadavg()[0])
+    except (AttributeError, OSError):
+        load1 = 0.0
+    if psutil is not None:
+        return load1, float(psutil.cpu_percent(interval=None)), float(psutil.virtual_memory().used) / (1024**3)
+    ram_used_gib = 0.0
+    try:
+        meminfo: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                meminfo[key] = int(rest.strip().split()[0])
+        if "MemTotal" in meminfo and "MemAvailable" in meminfo:
+            ram_used_gib = max(0, meminfo["MemTotal"] - meminfo["MemAvailable"]) / (1024**2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return load1, 0.0, ram_used_gib
+
+
+class _LogStreamer:
+    """Daemon tail thread that mirrors a growing log file to stdout so `hf jobs logs` stays live."""
+
+    def __init__(self, path: Path, *, poll_s: float = 0.25) -> None:
+        self._path = path
+        self._poll_s = poll_s
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"log-stream-{path.name}", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+
+    def _run(self) -> None:
+        while not self._path.exists():
+            if self._stop.is_set():
+                return
+            self._stop.wait(self._poll_s)
+        with self._path.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if chunk:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    continue
+                if self._stop.is_set():
+                    break
+                self._stop.wait(self._poll_s)
+
+
+def _log_output_dir_summary(output_dir: Path) -> None:
+    """Print a concise directory listing of output_dir to stdout so artifact survival is visible in job logs."""
+    print(f"[run_hf_job] Artifacts in {output_dir}:", flush=True)  # noqa: T201
+    if not output_dir.exists():
+        print("  (directory missing)", flush=True)  # noqa: T201
+        return
+    entries = sorted(output_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        print("  (empty)", flush=True)  # noqa: T201
+        return
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                children = list(entry.iterdir())
+                total_bytes = sum(child.stat().st_size for child in children if child.is_file())
+                has_adapter = (entry / "adapter_config.json").exists()
+                tag = ", adapter_config.json" if has_adapter else ""
+                print(  # noqa: T201
+                    f"  {entry.name}/ ({len(children)} entries, {total_bytes:,} B{tag})",
+                    flush=True,
+                )
+            else:
+                size = entry.stat().st_size
+                print(f"  {entry.name} ({size:,} B)", flush=True)  # noqa: T201
+        except OSError as exc:
+            print(f"  {entry.name} (stat error: {exc})", flush=True)  # noqa: T201
+
+
 class _GpuTelemetryAndWatchdog:
     """5-second nvidia-smi CSV logger + zero-GPU-utilization hang watchdog."""
 
@@ -164,6 +254,8 @@ class _GpuTelemetryAndWatchdog:
         idle_since: float | None = None
         # Model loading and dataset mapping run no kernels, so the short limit applies only once a GPU has worked.
         seen_busy = False
+        if psutil is not None:
+            psutil.cpu_percent(interval=None)
         with self._csv_path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             if write_header:
@@ -175,15 +267,31 @@ class _GpuTelemetryAndWatchdog:
                         "memory_used_mib",
                         "memory_total_mib",
                         "power_draw_w",
+                        "load1",
+                        "cpu_pct",
+                        "ram_used_gib",
                     ]
                 )
                 handle.flush()
             while not self._stop.is_set():
                 rows = _query_nvidia_smi()
+                load1, cpu_pct, ram_used_gib = _query_host_metrics()
                 now_mono = time.monotonic()
                 now_iso = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
                 for idx, util, mem_used, mem_total, power in rows:
-                    writer.writerow([now_iso, idx, f"{util:.1f}", mem_used, mem_total, power])
+                    writer.writerow(
+                        [
+                            now_iso,
+                            idx,
+                            f"{util:.1f}",
+                            mem_used,
+                            mem_total,
+                            power,
+                            f"{load1:.2f}",
+                            f"{cpu_pct:.1f}",
+                            f"{ram_used_gib:.2f}",
+                        ]
+                    )
                 if rows:
                     handle.flush()
                 if self._zero_gpu_kill_seconds > 0 and self.watchdog_armed.is_set() and rows:
@@ -224,6 +332,80 @@ def find_latest_adapter_dir(output_dir: Path) -> Path:
         raise FileNotFoundError(f"No PEFT adapter_config.json found in {output_dir} or its checkpoint-* subdirs")
     checkpoints.sort(key=lambda item: item[0])
     return checkpoints[-1][1]
+
+
+def _check_adapter_lora_b_on_disk(adapter_dir: Path) -> tuple[int, int, float]:
+    """Check saved adapter safetensors on disk for non-zero lora_B weights."""
+    from safetensors.torch import load_file  # noqa: PLC0415 - heavy runtime import
+
+    weights_path = adapter_dir / "adapter_model.safetensors"
+    if not weights_path.exists():
+        raise FileNotFoundError(f"Adapter weights missing: {weights_path}")
+    state = load_file(str(weights_path), device="cpu")
+    lora_b_count = 0
+    nonzero_lora_b = 0
+    max_lora_b_norm = 0.0
+    for name, tensor in state.items():
+        if "lora_B" in name:
+            lora_b_count += 1
+            norm = float(tensor.detach().float().norm().item())
+            if norm > 0.0:
+                nonzero_lora_b += 1
+                max_lora_b_norm = max(max_lora_b_norm, norm)
+    if lora_b_count == 0:
+        raise RuntimeError(f"No lora_B parameters found in adapter {adapter_dir}")
+    if nonzero_lora_b == 0:
+        raise RuntimeError(f"All {lora_b_count} lora_B parameters in {adapter_dir} are zero (untrained checkpoint)")
+    return lora_b_count, nonzero_lora_b, max_lora_b_norm
+
+
+def _post_json(url: str, payload: dict[str, Any], *, timeout_s: float = 120.0) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - local rollout server URL
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def verify_adapter_via_server(base_url: str, adapter_dir: Path, *, timeout_s: float = 180.0) -> dict[str, Any]:
+    """Verify the saved PEFT adapter using the still-running rollout server instead of reloading the base model."""
+    print(f"[run_hf_job] Verifying adapter {adapter_dir} via live rollout server {base_url}", flush=True)  # noqa: T201
+    lora_b_count, nonzero_lora_b, max_lora_b_norm = _check_adapter_lora_b_on_disk(adapter_dir)
+    adapter_name = f"verify_{int(time.time())}"
+    base = base_url.rstrip("/")
+    _post_json(
+        f"{base}/v1/load_lora_adapter",
+        {"lora_name": adapter_name, "lora_path": str(adapter_dir)},
+        timeout_s=timeout_s,
+    )
+    try:
+        response = _post_json(
+            f"{base}/v1/chat/completions",
+            {
+                "model": adapter_name,
+                "messages": [{"role": "user", "content": "The ferry arrived at dawn."}],
+                "max_tokens": 8,
+                "temperature": 0.0,
+            },
+            timeout_s=timeout_s,
+        )
+    finally:
+        with contextlib.suppress(urllib.error.URLError, TimeoutError, OSError):
+            _post_json(f"{base}/v1/unload_lora_adapter", {"lora_name": adapter_name}, timeout_s=30.0)
+    choices = response.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"Live server chat verification returned no choices for {adapter_dir}: {response}")
+    usage = response.get("usage") or {}
+    summary = {
+        "adapter_dir": str(adapter_dir),
+        "via_server": base,
+        "lora_b_tensors": lora_b_count,
+        "nonzero_lora_b_tensors": nonzero_lora_b,
+        "max_lora_b_norm": max_lora_b_norm,
+        "finish_reason": choices[0].get("finish_reason"),
+        "completion_tokens": usage.get("completion_tokens"),
+    }
+    print(f"[run_hf_job] Adapter verification (live server) PASSED: {summary}", flush=True)  # noqa: T201
+    return summary
 
 
 def verify_adapter(base_model: str, adapter_dir: Path, *, device: str = "auto") -> dict[str, Any]:
@@ -331,12 +513,17 @@ def run_job(args: argparse.Namespace) -> int:
     if pad_token:
         server_cmd.extend(["--pad-token", str(pad_token)])
 
+    has_output_dir = any(arg == "--output_dir" or arg.startswith("--output_dir=") for arg in args.train_args)
+    train_args = list(args.train_args)
+    if not has_output_dir:
+        train_args.append(f"--output_dir={output_dir}")
+
     trainer_cmd = [
         sys.executable,
         "-m",
         "recipes.writing_assistant.train",
         str(args.config),
-        *args.train_args,
+        *train_args,
     ]
 
     server_env = os.environ.copy()
@@ -345,8 +532,11 @@ def run_job(args: argparse.Namespace) -> int:
     trainer_env["CUDA_VISIBLE_DEVICES"] = str(args.trainer_gpu)
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
+    trainer_env.setdefault("WA_EPISODE_LOG", str(output_dir / "episodes.jsonl"))
 
     rc = 1
+    server_base_url = f"http://{host}:{port}"
+    log_streamer = _LogStreamer(trainer_log_path)
     try:
         telemetry.start()
         print(f"[run_hf_job] Starting rollout server on GPU {args.rollout_gpu}: {' '.join(server_cmd)}", flush=True)  # noqa: T201
@@ -367,6 +557,7 @@ def run_job(args: argparse.Namespace) -> int:
                     stdout=trainer_log_handle,
                     stderr=subprocess.STDOUT,
                 )
+                log_streamer.start()
                 telemetry.watchdog_armed.set()
                 while True:
                     rc_poll = trainer_proc.poll()
@@ -394,7 +585,17 @@ def run_job(args: argparse.Namespace) -> int:
                         rc = 124
                         break
                     time.sleep(2.0)
+            log_streamer.stop()
+            telemetry.watchdog_armed.clear()
+            _log_output_dir_summary(output_dir)
+            if rc == 0 and args.verify_adapter:
+                adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
+                if server_proc.poll() is None:
+                    verify_adapter_via_server(server_base_url, adapter_dir)
+                else:
+                    verify_adapter(model, adapter_dir, device=args.verify_device)
     finally:
+        log_streamer.stop()
         _terminate_process(trainer_proc, "trainer")
         _terminate_process(server_proc, "rollout_server")
         telemetry.stop()
@@ -406,9 +607,6 @@ def run_job(args: argparse.Namespace) -> int:
         )
         return rc
 
-    if args.verify_adapter:
-        adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
-        verify_adapter(model, adapter_dir, device=args.verify_device)
     return 0
 
 

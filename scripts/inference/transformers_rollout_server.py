@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import re
+import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -325,7 +326,7 @@ class RolloutServer:
         self._lock = Lock()
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
-        self._pending: defaultdict[str, deque[tuple[DecodeRow, Future[Generation]]]] = defaultdict(deque)
+        self._pending: defaultdict[str, deque[tuple[DecodeRow, Future[Generation], float]]] = defaultdict(deque)
         self._batch_running = False
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
@@ -547,26 +548,70 @@ class RolloutServer:
         if any(not 0 <= token < self._vocab_size for token in ids):
             raise HTTPException(400, f"Prompt token IDs must be in [0, {self._vocab_size}).")
 
+    @staticmethod
+    def _log_batch(
+        *,
+        t_start: float,
+        t_end: float,
+        rows: list[DecodeRow],
+        generations: list[Generation],
+        queue_waits_s: list[float],
+        adapter: str,
+        pending_left: int,
+    ) -> None:
+        gen_lens = [len(gen.ids) for gen in generations]
+        prompt_width = max((len(row.prompt) for row in rows), default=0)
+        print(  # noqa: T201
+            json.dumps(
+                {
+                    "event": "batch",
+                    "t_start": round(t_start, 3),
+                    "t_end": round(t_end, 3),
+                    "rows": len(rows),
+                    "prompt_width": prompt_width,
+                    "gen_lens": gen_lens,
+                    "steps": max(gen_lens, default=0),
+                    "queue_waits_s": queue_waits_s,
+                    "adapter": adapter,
+                    "pending_left": pending_left,
+                }
+            ),
+            flush=True,
+        )
+
     def _generate_chat(self, name: str, row: DecodeRow) -> Generation:
         size = self.settings.max_batch_size
         if size == 1:
+            t_start = time.time()
             with self._using_model(name) as model:
-                return self._generate(model, [row])[0]
+                generations = self._generate(model, [row])
+            t_end = time.time()
+            self._log_batch(
+                t_start=t_start,
+                t_end=t_end,
+                rows=[row],
+                generations=generations,
+                queue_waits_s=[0.0],
+                adapter=name,
+                pending_left=0,
+            )
+            return generations[0]
 
         result: Future[Generation] = Future()
+        enqueued_at = time.monotonic()
         with self._batch_ready:
             if not self._batch_running:
                 # The first request must also be free to return before the batch ends.
                 Thread(target=self._drain_chat_batches, daemon=True).start()
                 self._batch_running = True
-            self._pending[name].append((row, result))
+            self._pending[name].append((row, result, enqueued_at))
             self._batch_ready.notify()
         return result.result()
 
     def _drain_chat_batches(self) -> None:
         size = self.settings.max_batch_size
         wait = self.settings.batch_wait_ms / 1000
-        batch: list[tuple[DecodeRow, Future[Generation]]] = []
+        batch: list[tuple[DecodeRow, Future[Generation], float]] = []
         try:
             while True:
                 with self._batch_ready:
@@ -584,13 +629,28 @@ class RolloutServer:
                         del self._pending[target]
 
                 try:
-                    rows, futures = zip(*batch, strict=True)
+                    rows, futures, enqueued_times = zip(*batch, strict=True)
                     with self._using_model(target) as model:
-                        self._generate(
+                        t_start = time.time()
+                        now_mono = time.monotonic()
+                        queue_waits_s = [round(max(0.0, now_mono - enq), 4) for enq in enqueued_times]
+                        generations = self._generate(
                             model, list(rows), on_row_done=lambda i, gen, futures=futures: futures[i].set_result(gen)
                         )
+                        t_end = time.time()
+                    with self._batch_ready:
+                        pending_left = sum(len(q) for q in self._pending.values())
+                    self._log_batch(
+                        t_start=t_start,
+                        t_end=t_end,
+                        rows=list(rows),
+                        generations=generations,
+                        queue_waits_s=queue_waits_s,
+                        adapter=target,
+                        pending_left=pending_left,
+                    )
                 except Exception as exc:
-                    for _, future in batch:
+                    for _, future, _ in batch:
                         if not future.done():
                             future.set_exception(exc)
                 batch.clear()
@@ -599,7 +659,7 @@ class RolloutServer:
                 pending, self._pending = self._pending, defaultdict(deque)
                 self._batch_running = False
             for remaining in (batch, *pending.values()):
-                for _, future in remaining:
+                for _, future, _ in remaining:
                     if not future.done():
                         future.set_exception(exc)
             raise

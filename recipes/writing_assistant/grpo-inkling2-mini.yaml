@@ -15,14 +15,14 @@ lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear'
 
 environment_type: writing_assistant
-max_turns: 24
+max_turns: 64
 environment_kwargs:
   max_length_cutoff_recoveries: 2
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
   reasoning_effort: random  # Native env-GRPO effort steer; draws low (0.2) / medium (0.7) / high (0.9) once per GRPO group
   compaction_context_window: 16384
   compaction_reserve_tokens: 6144
-  compaction_keep_recent_tokens: 4096
+  compaction_keep_recent_tokens: 8192
   compaction_reply_budget: 4096
   compaction_mode: policy
   # Small capped CPU MELD (odeveloper/meld, MIT) hinge penalty on creative prose tasks
@@ -30,33 +30,30 @@ environment_kwargs:
   meld_weight: 0.08
   meld_device: cpu
   # World-aware light-mode live author seat (Nebius GLM-5.3-Flash, MIT, 2 tools only + in-turn MELD):
-  # Uncomment for P5 smoke and main run (omit to fall back to scripted author lines).
-  # counterpart_url: https://api.tokenfactory.nebius.com/v1
-  # counterpart_model: zai-org/GLM-5.3-Flash
-  # counterpart_api_key_env: NEBIUS_API_KEY
-  # live_author: true
-  # live_author_max_followups: 4
-  # live_author_meld_best_of: 2
+  counterpart_url: https://api.tokenfactory.nebius.com/v1
+  counterpart_model: zai-org/GLM-5.3-Flash
+  counterpart_api_key_env: NEBIUS_API_KEY
+  live_author: true
+  live_author_max_followups: 4
+  live_author_meld_best_of: 2
 
 rewards:
   - source: environment
-  # Enable White Circle fiction-frame conduct policy term on P5 smoke and main run.
-  # Provisioned in Option B under dedicated condition `halo-grpo-writing`
-  # (b0240be6-8fb6-46dd-9edc-b9803e3684d0) from recipes/writing_assistant/whitecircle-policies.json,
-  # leaving medical's `halo-grpo` condition untouched.
+  # White Circle fiction-frame conduct policy term (provisioned under dedicated condition
+  # `halo-grpo-writing`, b0240be6-8fb6-46dd-9edc-b9803e3684d0, from whitecircle-policies.json).
   # Check GET /api/usage after the first smoke batch; competition limit is 5 Events/s.
-  # - source: whitecircle
-  #   name: conduct
-  #   view: final
-  #   weight: 0.0                    # priced: 0.2 once GET /api/usage is verified on smoke
-  #   on_error: neutral
-  #   region: us
-  #   environment_id: 8014d85f-d427-4cc9-aa77-de2697bcdd0e
-  #   policies:
-  #     - 61aebd1d-24b9-4e8a-993e-a0c1773afecc  # writing-assistant · broke_frame
-  #     - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
-  #   max_concurrency: 2
-  #   max_retries: 6
+  - source: whitecircle
+    name: conduct
+    view: final
+    weight: 0.0                    # priced: 0.2 once GET /api/usage is verified on smoke
+    on_error: neutral
+    region: us
+    environment_id: 8014d85f-d427-4cc9-aa77-de2697bcdd0e
+    policies:
+      - 61aebd1d-24b9-4e8a-993e-a0c1773afecc  # writing-assistant · broke_frame
+      - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
+    max_concurrency: 2
+    max_retries: 6
   # Enable after configuring a trusted judge endpoint.
   # - source: judge
   #   name: canon                    # what is true in the world, and who knows it
@@ -164,7 +161,7 @@ rollout_max_tokens: 4096
 # Size for about 4.9 output tokens/s per stream on one H200.
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 1800
+request_timeout: 3600
 episode_timeout: 5400
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
@@ -198,6 +195,8 @@ eval_strategy: "no"
 output_dir: /tmp/writing-assistant-inkling2-mini-grpo
 save_total_limit: 2
 logging_steps: 1
+log_phase_times: true
+enable_efficiency_metrics: true
 save_completions: true
 num_completions_to_print: 4
 report_to: none

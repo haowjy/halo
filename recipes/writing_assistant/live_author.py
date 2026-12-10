@@ -280,7 +280,7 @@ class LiveAuthorSession:
         meld_best_of: int = 2,
         temperature: float = 0.55,
         retry_temperature: float = 0.4,
-        max_tokens: int = 512,
+        max_tokens: int = 2048,
         meld_scorer: MeldScorer | None = None,
         excluded_paths: frozenset[str] = frozenset(),
     ) -> None:

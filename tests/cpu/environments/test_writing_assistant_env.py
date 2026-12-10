@@ -620,7 +620,7 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     assert parsed_field(parsed, "max_train_row_tokens") == 16384
     assert parsed_field(parsed, "gradient_accumulation_steps") == 8
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
-    assert rollout.request_timeout == 1800
+    assert rollout.request_timeout == 3600
     assert rollout.episode_timeout == 5400
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "request_met"}

@@ -109,6 +109,8 @@ class _Situation:
     started_at: float = field(default_factory=time.monotonic)
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
+    situation_id: str = ""
+    effort: str | None = None
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -321,6 +323,24 @@ def _meld_prose(episode: Episode, starting_files: Mapping[str, str], device: str
     from writing_assistant.llm.meld import score_meld  # noqa: PLC0415 - lazy import when meld_weight > 0
 
     return dict(score_meld(joined, device=device, local_files_only=False))
+
+
+def _append_episode_log(row: Mapping[str, Any]) -> None:
+    """Append one JSONL record to WA_EPISODE_LOG when set (atomic O_APPEND for concurrent Ray actors)."""
+    path = os.environ.get("WA_EPISODE_LOG")
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(row, ensure_ascii=False, default=float) + "\n").encode("utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
 
 
 def _subject_writes(episode: Episode) -> dict[str, str | None]:
@@ -627,7 +647,22 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 excluded_paths=author_excluded_paths(task.payload),
             )
         state = _Situation(
-            episode, row["files"], acl.copy(), _active_judges(task, episode), live_author=live_author_session
+            episode,
+            row["files"],
+            acl.copy(),
+            _active_judges(task, episode),
+            live_author=live_author_session,
+            situation_id=str(context["situation_id"]),
+            effort=context.get("reasoning_effort"),
+        )
+        _append_episode_log(
+            {
+                "event": "reset",
+                "t": time.time(),
+                "situation_id": state.situation_id,
+                "effort": state.effort,
+                "kind": task.kind,
+            }
         )
         delivery = await self._advance(state, "")
         if live_author_session is not None:
@@ -903,6 +938,14 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if state.live_author is not None
             else {}
         )
+        live_author_empty_ends = sum(
+            1
+            for call in episode.calls
+            if call.endpoint == "live_author"
+            and call.finish_reason == "length"
+            and not (call.response or "").strip()
+            and not call.tool_calls
+        )
         assistant_msgs = [m for m in trajectory.messages if m.role == "assistant"]
         prompt_tok_counts = [len(m.prompt_token_ids) for m in assistant_msgs if m.prompt_token_ids is not None]
         completion_tok_counts = [len(m.token_ids) for m in assistant_msgs if m.token_ids is not None]
@@ -911,7 +954,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             token_metrics["episode/prompt_tokens"] = float(sum(prompt_tok_counts))
         if completion_tok_counts:
             token_metrics["episode/completion_tokens"] = float(sum(completion_tok_counts))
-        trajectory.info[_OUTCOMES] = {
+        outcomes = {
             **gate_metrics,
             **meld_metrics,
             **author_metrics,
@@ -934,11 +977,35 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/wall_s": max(0.0, time.monotonic() - state.started_at),
             "episode/live_author_wall_s": state.live_author_wall_s,
             "episode/meld_wall_s": state.meld_wall_s,
+            "episode/live_author_empty_ends": float(live_author_empty_ends),
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
             **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_SWITCHABLE, _ALWAYS_ON)},
         }
+        trajectory.info[_OUTCOMES] = outcomes
+        _append_episode_log(
+            {
+                "event": "graded",
+                "t": time.time(),
+                "situation_id": state.situation_id,
+                "effort": state.effort,
+                "kind": kind,
+                "status": episode.status,
+                "failure": episode.failure_reason,
+                "truncated": trajectory.truncated,
+                "success": float(success),
+                "gen_wall_s": max(0.0, outcomes["episode/wall_s"] - state.live_author_wall_s - state.meld_wall_s),
+                "live_author_wall_s": state.live_author_wall_s,
+                "meld_wall_s": state.meld_wall_s,
+                "author_finish_reasons": [
+                    call.finish_reason for call in episode.calls if call.endpoint == "live_author"
+                ],
+                "subject_finish_reasons": [call.finish_reason for call in episode.calls if call.endpoint == "halo"],
+                "reasoning_chars_per_turn": [len(call.reasoning) for call in episode.calls if call.endpoint == "halo"],
+                **outcomes,
+            }
+        )
         # A policy stall is a scored failure, not an infrastructure fault.
         if episode.status == "failed" and episode.failure_reason != "stall_loop":
             return self._invalid_grade(trajectory, episode.failure_reason)
