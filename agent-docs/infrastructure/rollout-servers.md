@@ -69,6 +69,18 @@ static batch. The server emits JSON `batch` summaries with prefill and decode
 step counts, mean active rows per decode step, tokens generated, and queue
 waits. Use GPU telemetry to measure utilization.
 
+Pass `--compile-decode` to capture Inkling-2-Mini's single-token decode in CUDA graphs. Prefill and sampling
+stay eager. Before serving, the server warms batch buckets 1, 4, 8, 16, 24 and 32, capped at
+`--max-batch-size`. Set `--compile-decode-buckets` to a space-separated list to change them. Full-attention
+KV is allocated to `--max-model-len` for every batch slot; set that limit to the context you need.
+The first compatible LoRA sets the captured layout. Later adapters with the same linear targets, ranks
+and scales copy weights into that slot; other layouts and failed captures use eager decode.
+Sleeping drops the graphs, and waking warms them again.
+
+Run `python -m scripts.inference.probe_compile_decode` in the Halo image to check logits, greedy tokens
+and in-place LoRA updates, and measure CUDA decode time. Pass `--model <checkpoint>` to test serving weights
+or `--dtype float32` to check fp32 instead of bf16.
+
 ## Weight sync
 
 Both engines receive the **full model** every sync, a merged LoRA included, unless a LoRA run serves its

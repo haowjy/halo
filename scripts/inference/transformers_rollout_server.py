@@ -10,7 +10,7 @@ import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,7 +53,13 @@ from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX,
 from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.introspection.config_access import get_config_field
-from scripts.inference.inkling2_rollout_cache import merge_rows, select_rows, supports_row_resize
+from scripts.inference.inkling2_decode_graph import (
+    ACTIVE_ADAPTER,
+    DEFAULT_DECODE_BUCKETS,
+    BucketedDecode,
+    DecodeAdapter,
+)
+from scripts.inference.inkling2_rollout_cache import StaticDecodeCache, merge_rows, select_rows, supports_row_resize
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +101,8 @@ class ServerSettings:
     max_batch_size: int = 8
     max_refill_per_step: int = 4
     batch_wait_ms: float = 25.0
+    compile_decode: bool = False
+    compile_decode_buckets: tuple[int, ...] = DEFAULT_DECODE_BUCKETS
 
     def __post_init__(self) -> None:
         if self.max_batch_size < 1:
@@ -103,6 +111,11 @@ class ServerSettings:
             raise ValueError("--max-refill-per-step must be at least 1")
         if not 0 <= self.batch_wait_ms / 1000 <= TIMEOUT_MAX:
             raise ValueError("--batch-wait-ms must be nonnegative and fit a thread timeout")
+
+        if self.compile_decode and (not self.compile_decode_buckets or min(self.compile_decode_buckets) < 1):
+            raise ValueError("--compile-decode-buckets requires positive sizes.")
+        if self.compile_decode and self.max_model_len < 2:
+            raise ValueError("--compile-decode requires --max-model-len of at least 2.")
 
 
 class TokenizeRequest(BaseModel):
@@ -297,26 +310,41 @@ class _DecodeBatch:
         self.resizable = False
 
     def advance(
-        self, model: PreTrainedModel | PeftModel, logits_kwargs: dict[str, int], *, allow_resize: bool
+        self,
+        model: PreTrainedModel | PeftModel,
+        logits_kwargs: dict[str, int],
+        *,
+        allow_resize: bool,
+        decoder: BucketedDecode | None = None,
     ) -> tuple[int, int]:
-        outputs = model(
-            input_ids=self.input_ids,
-            attention_mask=self.mask[:, : self.end],
-            position_ids=self.position_ids,
-            cache=self.cache,
-            use_cache=True,
-            return_dict=True,
-            **logits_kwargs,
-        )
-        if outputs.cache is None:
-            raise RuntimeError("Rollout model did not return a cache with use_cache=True.")
-        if self.cache is None and allow_resize:
-            self.resizable = supports_row_resize(outputs.cache)
-            if not self.resizable:
-                logger.warning("Using a static rollout batch: unsupported %s layout.", type(outputs.cache).__name__)
-        self.cache = outputs.cache
+        if decoder is not None:
+            if not isinstance(self.cache, StaticDecodeCache):
+                decoder.cache.load_rows(self.cache, 0, self.end - 1, self.end - 1)
+                self.cache = decoder.cache
+                self.left_pads = (self.mask == 0).sum(-1)
+            logits = decoder(self.input_ids, self.position_ids, self.left_pads, self.end - 1)
+        else:
+            outputs = model(
+                input_ids=self.input_ids,
+                attention_mask=self.mask[:, : self.end],
+                position_ids=self.position_ids,
+                cache=self.cache,
+                use_cache=True,
+                return_dict=True,
+                **logits_kwargs,
+            )
+            if outputs.cache is None:
+                raise RuntimeError("Rollout model did not return a cache with use_cache=True.")
+            if self.cache is None and allow_resize:
+                self.resizable = supports_row_resize(outputs.cache)
+                if not self.resizable:
+                    logger.warning(
+                        "Using a static rollout batch: unsupported %s layout.", type(outputs.cache).__name__
+                    )
+            self.cache = outputs.cache
 
-        self.input_ids = RolloutSampler.sample(outputs.logits[:, -1], self.states, self.pad)
+            logits = outputs.logits
+        self.input_ids = RolloutSampler.sample(logits[:, -1], self.states, self.pad)
         keep = []
         survivors = []
         completed = generated = 0
@@ -343,12 +371,17 @@ class _DecodeBatch:
             self.states.clear()
         elif self.resizable and completed:
             self.states = survivors
-            self.end = max(state.length for state in survivors)
+            old_end, self.end = self.end, max(state.length for state in survivors)
             indices = self.input_ids.new_tensor(keep)
-            select_rows(self.cache, indices, self.end - 1)
+            if isinstance(self.cache, StaticDecodeCache):
+                self.cache.move_rows(indices, old_end - 1, self.end - 1)
+            else:
+                select_rows(self.cache, indices, self.end - 1)
             self.input_ids = self.input_ids.index_select(0, indices)
             self.position_ids = self.position_ids.index_select(0, indices)
             self.mask = self._build_mask(survivors, self.end, self.input_ids.device)
+            if isinstance(self.cache, StaticDecodeCache):
+                self.left_pads = (self.mask == 0).sum(-1)
         return completed, generated
 
     def merge(self, incoming: _DecodeBatch) -> None:
@@ -357,7 +390,14 @@ class _DecodeBatch:
         input_ids = torch.cat((self.input_ids, incoming.input_ids))
         position_ids = torch.cat((self.position_ids, incoming.position_ids))
         mask = self._build_mask(states, new_end, input_ids.device)
-        merge_rows(self.cache, incoming.cache, new_end - 1)
+        if isinstance(self.cache, StaticDecodeCache):
+            if new_end != self.end:
+                indices = torch.arange(len(self.states), device=input_ids.device)
+                self.cache.move_rows(indices, self.end - 1, new_end - 1)
+            self.cache.load_rows(incoming.cache, len(self.states), new_end - 1, incoming.end - 1)
+            self.left_pads = (mask == 0).sum(-1)
+        else:
+            merge_rows(self.cache, incoming.cache, new_end - 1)
         self.end, self.states, self.input_ids, self.position_ids, self.mask = (
             new_end,
             states,
@@ -534,6 +574,13 @@ class RolloutServer:
         self._batch_running = False
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
+        self._decode_adapter: DecodeAdapter | None = None
+        self._decoder: BucketedDecode | None = None
+        self._decode_lock = Lock() if settings.compile_decode else nullcontext()
+        if settings.compile_decode and not isinstance(
+            model.config.get_text_config(decoder=True), Inkling2LoopTextConfig
+        ):
+            raise ValueError("--compile-decode requires Inkling-2-Mini.")
         num_embeddings = model.get_input_embeddings().num_embeddings
         self._vocab_size = min(num_embeddings, get_config_field(model.config, "unpadded_vocab_size", num_embeddings))
 
@@ -576,6 +623,7 @@ class RolloutServer:
                 self._batch_ready.wait_for(lambda: not self._batch_running and not self._in_use)
             with self._lock:
                 model = self.base if self._peft is None else self._peft
+                self._decoder = None
                 model.to("cpu")
                 if self._home_device.type == "cuda":
                     with torch.cuda.device(self._home_device):
@@ -593,13 +641,18 @@ class RolloutServer:
                 self._power_state = "paused"
             model = self.base if self._peft is None else self._peft
             model.to(self._home_device)
+            self.warm_decode()
             with self._batch_ready:
                 self._power_state = "awake"
 
     def load_adapter(self, request: LoadAdapterRequest) -> None:
         name, path = request.lora_name, Path(request.lora_path)
-        with self._lock:
-            if name == self.served_name or name in self._adapters:
+        with self._decode_lock, self._lock:
+            if (
+                name == self.served_name
+                or (self.settings.compile_decode and name == ACTIVE_ADAPTER)
+                or name in self._adapters
+            ):
                 raise HTTPException(400, f"Model {name!r} already exists; unload it before reloading.")
             if len(self._adapters) >= self.settings.max_cpu_loras:
                 raise HTTPException(400, "Adapter registry is full; unload an adapter before loading another.")
@@ -631,13 +684,18 @@ class RolloutServer:
         try:
             with self._batch_ready:
                 self._batch_ready.wait_for(lambda: not self._pending.get(name) and not self._in_use[name])
-            with self._lock:
-                if len(self._adapters) == 1:
+            with self._decode_lock, self._lock:
+                if len(self._adapters) == 1 and self._decode_adapter is None:
                     self._peft.unload()
                     self._peft = None
+                    if self._power_state == "awake":
+                        self.warm_decode()
                 else:
                     self._peft.delete_adapter(name)
                 del self._adapters[name]
+                if self._decode_adapter is not None:
+                    with torch.no_grad():
+                        self._decode_adapter.forget(name)
                 logger.info("Unloaded adapter %s", name)
                 with self._batch_ready:
                     self._retiring.discard(name)
@@ -645,6 +703,44 @@ class RolloutServer:
             with self._batch_ready:
                 self._retiring.discard(name)
             raise
+
+    @torch.no_grad()
+    def warm_decode(self) -> None:
+        """Allocate cache storage and warm each decode bucket before serving."""
+        if not self.settings.compile_decode:
+            return
+        config = self.base.config.get_text_config(decoder=True)
+        max_batch_size = self.settings.max_batch_size
+        sizes = (*self.settings.compile_decode_buckets, max_batch_size)
+        if self.settings.experts_implementation == "batched_mm":
+            sizes += (_BATCHED_MM_MAX_TOKENS,)
+        buckets = sorted({min(size, max_batch_size) for size in sizes})
+        default_experts = config._experts_implementation
+
+        def experts_for_bucket(size: int) -> str:
+            if self.base.device.type == "cpu" or (
+                self.settings.experts_implementation == "batched_mm" and size <= _BATCHED_MM_MAX_TOKENS
+            ):
+                return "batched_mm"
+            return default_experts
+
+        if self._decode_adapter is not None:
+            self._peft.set_adapter(ACTIVE_ADAPTER, inference_mode=True)
+        elif self._peft is not None:
+            # No compatible slot on the PEFT model.
+            return
+
+        ids = torch.zeros((1, 1), device=self.base.device, dtype=torch.long)
+        try:
+            example = self.base(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=True, logits_to_keep=1)
+            self._decoder = BucketedDecode(
+                self.base, example.cache, buckets, self.settings.max_model_len, experts_for_bucket=experts_for_bucket
+            )
+        except (RuntimeError, ValueError):
+            self._decoder = None
+            logger.warning("Could not warm compiled decode; using eager decode.", exc_info=True)
+        else:
+            logger.info("Warmed decode buckets %s", buckets)
 
     def tokenize(self, prompt: str) -> list[int]:
         with self._tokenizer_lock:
@@ -775,6 +871,28 @@ class RolloutServer:
                 peft_model.delete_adapter(name)
             raise
         self._peft = peft_model
+        if self.settings.compile_decode and self._decode_adapter is None:
+            self._decoder = None
+            if DecodeAdapter.linear_layers(self.base, name, state):
+                try:
+                    peft_model.add_adapter(ACTIVE_ADAPTER, config)
+                except (RuntimeError, ValueError):
+                    if ACTIVE_ADAPTER in peft_model.peft_config:
+                        peft_model.delete_adapter(ACTIVE_ADAPTER)
+                    logger.warning(
+                        "Could not install the compiled decode LoRA slot; using eager decode.", exc_info=True
+                    )
+                else:
+                    peft_model.eval()
+                    self._decode_adapter = DecodeAdapter(self.base)
+                    with torch.no_grad():
+                        self._decode_adapter.refresh(None)
+                    if self._power_state == "awake":
+                        self.warm_decode()
+        if self._decode_adapter is not None:
+            self._decode_adapter.register(name, state)
+        if self.settings.compile_decode and (self._decode_adapter is None or not self._decode_adapter.supports(name)):
+            logger.warning("Adapter %s does not match the compiled decode layout; using eager decode.", name)
 
     def _require_model_name(self, name: str | None) -> str:
         if name is None or name == self.served_name:
@@ -798,8 +916,13 @@ class RolloutServer:
                 elif name == self.served_name:
                     with self._peft.disable_adapter():
                         yield self._peft
+                    if self._decode_adapter is not None:
+                        self._peft.set_adapter(ACTIVE_ADAPTER, inference_mode=True)
                 else:
-                    self._peft.set_adapter(name)
+                    if self.settings.compile_decode:
+                        self._peft.set_adapter(name, inference_mode=True)
+                    else:
+                        self._peft.set_adapter(name)
                     yield self._peft
             finally:
                 if batched_mm:
@@ -929,6 +1052,24 @@ class RolloutServer:
         refill: Callable[[int], list[DecodeRow]] | None = None,
         telemetry: _BatchTelemetry | None = None,
     ) -> None:
+        with self._decode_lock:
+            self._generate_batch(name, rows, refill, telemetry)
+
+    def _generate_batch(
+        self,
+        name: str,
+        rows: list[DecodeRow],
+        refill: Callable[[int], list[DecodeRow]] | None,
+        telemetry: _BatchTelemetry | None,
+    ) -> None:
+        decoder = self._decoder
+        adapter_name = None if name == self.served_name else name
+        if (
+            decoder is not None
+            and adapter_name is not None
+            and (self._decode_adapter is None or not self._decode_adapter.supports(adapter_name))
+        ):
+            decoder = None
         device = self.base.device
         pad = self.tokenizer.pad_token_id or 0
         logits_kwargs = {"logits_to_keep": 1} if self.base._supports_logits_to_keep() else {}
@@ -946,8 +1087,16 @@ class RolloutServer:
                 and not prefill
                 and batch.input_ids.numel() <= _BATCHED_MM_MAX_TOKENS
             )
-            with self._using_model(name, batched_mm=batched_mm) as model:
-                finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
+            if decoder is not None and not prefill:
+                with self._lock, torch.no_grad():
+                    if self._decode_adapter is not None:
+                        self._decode_adapter.refresh(adapter_name)
+                    finished, generated = batch.advance(
+                        self.base, logits_kwargs, allow_resize=allow_resize, decoder=decoder
+                    )
+            else:
+                with self._using_model(name, batched_mm=batched_mm) as model:
+                    finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
             if telemetry is not None:
                 telemetry.rows_served += finished
                 telemetry.total_gen_tokens += generated
@@ -993,7 +1142,7 @@ class RolloutServer:
             ):
                 try:
                     incoming = prefill(waiting)
-                    if incoming is not None:
+                    if incoming is not None and not isinstance(batch.cache, StaticDecodeCache):
                         batch.merge(incoming)
                 except Exception as exc:
                     logger.warning("Refill of %d rows failed; keeping the live batch.", len(waiting), exc_info=True)
@@ -1001,6 +1150,11 @@ class RolloutServer:
                     for row in waiting:
                         if not row.result.done():
                             row.result.set_exception(exc.with_traceback(None))
+                else:
+                    # Static cache writes cannot be rolled back on device failure. Fail the batch rather than
+                    # continuing with potentially shifted KV rows.
+                    if incoming is not None and isinstance(batch.cache, StaticDecodeCache):
+                        batch.merge(incoming)
                 finally:
                     incoming = None
             advance(batch)
@@ -1187,7 +1341,9 @@ def load_server(settings: ServerSettings) -> RolloutServer:
         tokenizer.pad_token = settings.pad_token
     elif tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token or tokenizer.bos_token or tokenizer.unk_token
-    return RolloutServer(settings, model, tokenizer)
+    server = RolloutServer(settings, model, tokenizer)
+    server.warm_decode()
+    return server
 
 
 def main() -> None:
@@ -1234,6 +1390,8 @@ def main() -> None:
     parser.add_argument("--max-batch-size", type=int, default=defaults.max_batch_size)
     parser.add_argument("--max-refill-per-step", type=int, default=defaults.max_refill_per_step)
     parser.add_argument("--batch-wait-ms", type=float, default=defaults.batch_wait_ms)
+    parser.add_argument("--compile-decode", action="store_true", help="Capture bucketed Inkling-2-Mini decode.")
+    parser.add_argument("--compile-decode-buckets", nargs="+", type=int, default=defaults.compile_decode_buckets)
     args = vars(parser.parse_args())
     host, port = args.pop("host"), args.pop("port")
     for bound in ("max_model_len", "max_lora_rank", "max_loras", "max_cpu_loras"):
