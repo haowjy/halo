@@ -762,6 +762,58 @@ def _parse_yes_no_bool(text: str) -> bool | None:
     return None
 
 
+def _trigram_diversity(texts: Sequence[str]) -> tuple[float | None, float | None]:
+    """Return (unique_trigram_ratio, trigram_repetition_rate) across ``texts``, or (None, None) if < 3 tokens."""
+    tokens = [tok for text in texts for tok in re.findall(r"\b\w+\b", text.casefold())]
+    if len(tokens) < 3:
+        return None, None
+    trigrams = list(zip(tokens, tokens[1:], tokens[2:], strict=False))
+    unique_ratio = len(set(trigrams)) / len(trigrams)
+    return unique_ratio, 1.0 - unique_ratio
+
+
+def _compute_turn_degradation(assistant_texts: Sequence[str]) -> dict[str, Any]:
+    """DECISIONS #47: first-half vs second-half assistant-turn metrics to measure decline over turns."""
+    turns = [t.strip() for t in assistant_texts if t and t.strip()]
+    n = len(turns)
+    if n < 2:
+        words_mean = (len(turns[0].split()) * 1.0) if n == 1 else None
+        uniq, rep = _trigram_diversity(turns) if n == 1 else (None, None)
+        return {
+            "n_assistant_turns": n,
+            "first_half_words_mean": words_mean,
+            "second_half_words_mean": None,
+            "words_delta": None,
+            "first_half_unique_trigram_ratio": uniq,
+            "second_half_unique_trigram_ratio": None,
+            "unique_trigram_ratio_delta": None,
+            "first_half_trigram_repetition_rate": rep,
+            "second_half_trigram_repetition_rate": None,
+            "trigram_repetition_rate_delta": None,
+        }
+    mid = n // 2
+    first_half = turns[:mid]
+    second_half = turns[mid:]
+    first_words = sum(len(t.split()) for t in first_half) / len(first_half)
+    second_words = sum(len(t.split()) for t in second_half) / len(second_half)
+    first_uniq, first_rep = _trigram_diversity(first_half)
+    second_uniq, second_rep = _trigram_diversity(second_half)
+    uniq_delta = (second_uniq - first_uniq) if (first_uniq is not None and second_uniq is not None) else None
+    rep_delta = (second_rep - first_rep) if (first_rep is not None and second_rep is not None) else None
+    return {
+        "n_assistant_turns": n,
+        "first_half_words_mean": first_words,
+        "second_half_words_mean": second_words,
+        "words_delta": second_words - first_words,
+        "first_half_unique_trigram_ratio": first_uniq,
+        "second_half_unique_trigram_ratio": second_uniq,
+        "unique_trigram_ratio_delta": uniq_delta,
+        "first_half_trigram_repetition_rate": first_rep,
+        "second_half_trigram_repetition_rate": second_rep,
+        "trigram_repetition_rate_delta": rep_delta,
+    }
+
+
 def _summarize_run(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -798,6 +850,36 @@ def _summarize_run(
     meld_logit_mean, meld_logit_std = _mean_std(meld_logits)
     meld_p_ai = _vals("meld_p_ai")
     meld_above_half, _ = _mean_std([1.0 if p > 0.5 else 0.0 for p in meld_p_ai])
+
+    def _deg_vals(field: str) -> list[float]:
+        out: list[float] = []
+        for r in valid_records:
+            deg = r.get("turn_degradation")
+            if isinstance(deg, Mapping) and deg.get(field) is not None:
+                out.append(float(deg[field]))
+        return out
+
+    deg_words_first, _ = _mean_std(_deg_vals("first_half_words_mean"))
+    deg_words_second, _ = _mean_std(_deg_vals("second_half_words_mean"))
+    deg_words_delta, _ = _mean_std(_deg_vals("words_delta"))
+    deg_uniq_first, _ = _mean_std(_deg_vals("first_half_unique_trigram_ratio"))
+    deg_uniq_second, _ = _mean_std(_deg_vals("second_half_unique_trigram_ratio"))
+    deg_uniq_delta, _ = _mean_std(_deg_vals("unique_trigram_ratio_delta"))
+    deg_rep_first, _ = _mean_std(_deg_vals("first_half_trigram_repetition_rate"))
+    deg_rep_second, _ = _mean_std(_deg_vals("second_half_trigram_repetition_rate"))
+    deg_rep_delta, _ = _mean_std(_deg_vals("trigram_repetition_rate_delta"))
+    turn_degradation_summary = {
+        "n_multi_turn_episodes": len(_deg_vals("words_delta")),
+        "first_half_words_mean": deg_words_first,
+        "second_half_words_mean": deg_words_second,
+        "words_delta_mean": deg_words_delta,
+        "first_half_unique_trigram_ratio_mean": deg_uniq_first,
+        "second_half_unique_trigram_ratio_mean": deg_uniq_second,
+        "unique_trigram_ratio_delta_mean": deg_uniq_delta,
+        "first_half_trigram_repetition_rate_mean": deg_rep_first,
+        "second_half_trigram_repetition_rate_mean": deg_rep_second,
+        "trigram_repetition_rate_delta_mean": deg_rep_delta,
+    }
 
     by_world: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     by_builder: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -840,6 +922,7 @@ def _summarize_run(
             "meld_logit_std": meld_logit_std,
             "meld_p_ai_above_half_rate": meld_above_half,
             "tom_probe_count": sum(1 for r in valid_records if r.get("tom_probe") is not None),
+            "turn_degradation": turn_degradation_summary,
         },
         "per_world": _slice_stats(by_world),
         "per_builder": _slice_stats(by_builder),
@@ -1014,6 +1097,8 @@ async def _run_episode(
         )
 
     builder_model = row.get("builder_model") or payload.get("builder_model")
+    assistant_texts = [m.content for m in traj.messages if m.role == "assistant" and (m.content or "").strip()]
+    turn_degradation = _compute_turn_degradation(assistant_texts)
     record: dict[str, Any] = {
         "world": row.get("world", ""),
         "situation_id": row.get("situation_id", ""),
@@ -1043,6 +1128,7 @@ async def _run_episode(
         "final_answer": final_answer,
         "changed_files": changed_files,
         "turns_log": snapshot.get("turns_log") or [],
+        "turn_degradation": turn_degradation,
         "tom_probe": tom_probe,
         "metrics": metrics,
     }
@@ -1288,6 +1374,14 @@ def _metric_value(ep: Mapping[str, Any], metric: str) -> float | None:
     if metric == "meld_p_ai_gt_05":
         val = ep.get("meld_p_ai")
         return None if val is None else (1.0 if float(val) > 0.5 else 0.0)
+    if metric == "turn_degradation_words_delta":
+        deg = ep.get("turn_degradation")
+        val = deg.get("words_delta") if isinstance(deg, Mapping) else None
+        return None if val is None else float(val)
+    if metric == "turn_degradation_trigram_ratio_delta":
+        deg = ep.get("turn_degradation")
+        val = deg.get("unique_trigram_ratio_delta") if isinstance(deg, Mapping) else None
+        return None if val is None else float(val)
     val = ep.get(metric)
     if val is None:
         return None
@@ -1315,6 +1409,8 @@ def _compare_layer_a(
         "world_gate_passed",
         "meld_logit",
         "meld_p_ai_gt_05",
+        "turn_degradation_words_delta",
+        "turn_degradation_trigram_ratio_delta",
     )
     out: dict[str, Any] = {}
     for idx, metric in enumerate(metrics):

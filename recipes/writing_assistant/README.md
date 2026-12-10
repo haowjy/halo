@@ -3,7 +3,7 @@
 Run from the Halo checkout inside the Halo image. Mount the
 `writing-assistant` checkout at `$WA_CHECKOUT` and put its `src` on
 `PYTHONPATH` so Ray workers can import both checkouts. The public Hopper
-1.3.0 image already has the core dependencies; do not install the benchmark's
+1.3.1 image already has the core dependencies; do not install the benchmark's
 extras for scripted-counterpart runs.
 
 ```bash
@@ -73,7 +73,7 @@ beyond Halo's pins: use a disposable image for that.
 
 Use the same train export with [`grpo-inkling2-mini.yaml`](grpo-inkling2-mini.yaml). Start the Transformers
 rollout server on a separate GPU using the command at the top of the recipe.
-Run both processes from this checkout in the public Hopper 1.3.0 image.
+Run both processes from this checkout in the public Hopper 1.3.1 image.
 They must load the same checkpoint snapshot and share `rollout_adapter_dir`
 at the same absolute path for adapter updates.
 

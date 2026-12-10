@@ -1,4 +1,4 @@
-# On the rollout GPU, inside halo:hopper-1.3.0:
+# On the rollout GPU, inside halo:hopper-1.3.1:
 #   CUDA_VISIBLE_DEVICES=1 python -m scripts.inference.transformers_rollout_server \
 #     --model thinkingmachines/Inkling-2-Mini --host 127.0.0.1 \
 #     --pad-token '<|endoftext|>' --max-batch-size 16 --batch-wait-ms 75
@@ -15,9 +15,11 @@ lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear'
 
 environment_type: writing_assistant
-max_turns: 64
+max_turns: 24
 environment_kwargs:
   max_length_cutoff_recoveries: 2
+  world_gate_min_words: 800  # DECISIONS #49: lower rich world_gate from 1000 words for Inkling-2-Mini
+  reasoning_effort: medium  # Native env-GRPO effort steer; Inkling chat_template maps "medium" -> 0.7 (vs default 0.9)
   compaction_context_window: 16384
   compaction_reserve_tokens: 6144
   compaction_keep_recent_tokens: 4096

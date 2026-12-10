@@ -108,6 +108,7 @@ class _Situation:
     live_author: LiveAuthorSession | None = None
     started_at: float = field(default_factory=time.monotonic)
     live_author_wall_s: float = 0.0
+    meld_wall_s: float = 0.0
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -667,9 +668,13 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 and _should_run_meld(state.episode.state["task"])
             ):
                 async with self._meld_semaphore:
-                    state.meld = await asyncio.to_thread(
-                        _meld_prose, state.episode, state.starting_files, self._meld_device
-                    )
+                    t0 = time.monotonic()
+                    try:
+                        state.meld = await asyncio.to_thread(
+                            _meld_prose, state.episode, state.starting_files, self._meld_device
+                        )
+                    finally:
+                        state.meld_wall_s += time.monotonic() - t0
         return outcome
 
     async def _play_turn(self, trajectory: Trajectory, action: str, context: dict[str, Any]) -> StepOutcome:
@@ -898,10 +903,19 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if state.live_author is not None
             else {}
         )
+        assistant_msgs = [m for m in trajectory.messages if m.role == "assistant"]
+        prompt_tok_counts = [len(m.prompt_token_ids) for m in assistant_msgs if m.prompt_token_ids is not None]
+        completion_tok_counts = [len(m.token_ids) for m in assistant_msgs if m.token_ids is not None]
+        token_metrics: dict[str, float] = {}
+        if prompt_tok_counts:
+            token_metrics["episode/prompt_tokens"] = float(sum(prompt_tok_counts))
+        if completion_tok_counts:
+            token_metrics["episode/completion_tokens"] = float(sum(completion_tok_counts))
         trajectory.info[_OUTCOMES] = {
             **gate_metrics,
             **meld_metrics,
             **author_metrics,
+            **token_metrics,
             SOLVE_RATE_KEY: float(success),
             "outcome/clean_completion": float(complete),
             "outcome/subject_output": float(output),
@@ -910,13 +924,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "outcome/deterministic_checks_ok": float(det_ok),
             "outcome/deterministic_checks_rate": float(det_rate),
             "episode/turns": float(conv["turns"]),
+            "episode/assistant_turns": float(len(assistant_msgs)),
             "episode/file_writes": float(len(writes)),
             "episode/subject_words": float(sum(len(line.split()) for line in lines)),
+            "episode/subject_chars": float(sum(len(line) for line in lines) + sum(len(text) for text in changed)),
             "episode/repetition_loops": float(repetition["loop_count"]),
             "episode/repetition_severity": repetition["severity"],
             "episode/compactions": float(state.compactions),
             "episode/wall_s": max(0.0, time.monotonic() - state.started_at),
             "episode/live_author_wall_s": state.live_author_wall_s,
+            "episode/meld_wall_s": state.meld_wall_s,
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
