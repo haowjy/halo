@@ -234,8 +234,8 @@ gradient_accumulation_steps: 24
 # exceeding the ~18.6k EP1 H200 memory ceiling. Unpacked 1-row micro-batches stay
 # strictly <= max_train_row_tokens and are hidden behind prefetch during rollouts.
 # On colocated 1xH200, sleeping rollout server holds ~2.65 GiB CUDA context; 16384 OOM'd by 134 MiB
-# (136.28 / 139.80 GiB) on backward. 12288 keeps backward safely at ~105-110 GiB with ~30 GiB headroom.
-max_train_row_tokens: 12288
+# (136.28 / 139.80 GiB) on backward. 14336 keeps backward at ~124 GiB (~13 GiB headroom) and covers 12.8k solved rows.
+max_train_row_tokens: 14336
 learning_rate: 5.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true
