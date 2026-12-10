@@ -65,6 +65,13 @@ def _join_kv(left: torch.Tensor, right: torch.Tensor, width: int) -> torch.Tenso
 def merge_rows(cache: DynamicCache, incoming: DynamicCache, width: int) -> None:
     """Append prefilled rows, padding only KV. The caller aligns the attention mask to the same right edge."""
     for layer, new in zip(cache.layers, incoming.layers, strict=True):
+        for states, added in ((layer.conv_states, new.conv_states), (layer.recurrent_states, new.recurrent_states)):
+            if states.keys() != added.keys():
+                raise ValueError(f"Mismatched cache state keys: {sorted(states)} vs {sorted(added)}.")
+            for i, state in states.items():
+                if (state is None) != (added[i] is None):
+                    raise ValueError(f"Mismatched cache state at key {i!r}: one cache is None and the other is set.")
+    for layer, new in zip(cache.layers, incoming.layers, strict=True):
         keep = _kv_width(layer, width)
         layer.keys = _join_kv(layer.keys, new.keys, keep)
         layer.values = _join_kv(layer.values, new.values, keep)

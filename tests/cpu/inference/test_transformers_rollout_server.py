@@ -4,7 +4,7 @@ import json
 import math
 import socket
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from queue import Queue
@@ -34,6 +34,7 @@ from transformers import (
 
 from halo.models.attention import inkling2_relative_flex, selection
 from scripts.inference import transformers_rollout_server
+from scripts.inference.inkling2_rollout_cache import merge_rows
 from scripts.inference.transformers_rollout_server import (
     ChatRequest,
     Generation,
@@ -486,6 +487,242 @@ def test_inkling_continuous_batch_matches_single_row(
         assert max(abs(a - b) for a, b in zip(actual_scores, expected_scores, strict=True)) < tolerance
 
 
+def test_load_and_unload_adapter_during_continuous_refill(checkpoint, tmp_path, monkeypatch):
+    path, model = checkpoint
+    adapter_path = tmp_path / "adapter"
+    _save_adapter(model, adapter_path)
+    settings = ServerSettings(
+        model=str(path), served_model_name="mini", dtype="float32", device="cpu", max_batch_size=2, batch_wait_ms=10
+    )
+    rollout = load_server(settings)
+    single = RolloutServer(replace(settings, max_batch_size=1), rollout.base, rollout.tokenizer)
+
+    def make_req(name, prompt, budget):
+        return ChatRequest(
+            model=name,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=budget,
+            temperature=0,
+            ignore_eos=True,
+            return_token_ids=True,
+        )
+
+    base_req = make_req("mini", "The capital of", 6)
+    refill_req = make_req("mini", "Paris", 4)
+    expected_base = single.chat(base_req)["choices"][0]["token_ids"]
+    expected_refill = single.chat(refill_req)["choices"][0]["token_ids"]
+
+    between_steps, resume_decode = Event(), Event()
+    steps = 0
+    orig_using_model = rollout._using_model
+
+    @contextmanager
+    def pause_after_step_two(name):
+        nonlocal steps
+        with orig_using_model(name) as m:
+            yield m
+        steps += 1
+        if steps == 2:
+            between_steps.set()
+            assert resume_decode.wait(timeout=10)
+
+    monkeypatch.setattr(rollout, "_using_model", pause_after_step_two)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        first = executor.submit(rollout.chat, base_req)
+        try:
+            assert between_steps.wait(timeout=5)
+            # Queue a refill row AND call load_adapter between decode steps while the base batch is still running.
+            second = executor.submit(rollout.chat, refill_req)
+            while not rollout._pending.get("mini"):
+                sleep(0.005)
+            rollout.load_adapter(LoadAdapterRequest(lora_name="policy", lora_path=str(adapter_path)))
+            assert not first.done()
+        finally:
+            resume_decode.set()
+        assert first.result(timeout=10)["choices"][0]["token_ids"] == expected_base
+        assert second.result(timeout=10)["choices"][0]["token_ids"] == expected_refill
+
+    # Now verify unload_adapter waits for an active batch on that adapter instead of breaking it mid-decode.
+    policy_req = make_req("policy", "France is", 6)
+    monkeypatch.setattr(rollout, "_using_model", orig_using_model)
+    expected_policy = rollout.chat(policy_req)["choices"][0]["token_ids"]
+    between_steps.clear()
+    resume_decode.clear()
+    steps = 0
+    monkeypatch.setattr(rollout, "_using_model", pause_after_step_two)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        active = executor.submit(rollout.chat, policy_req)
+        try:
+            assert between_steps.wait(timeout=5)
+            unload = executor.submit(rollout.unload_adapter, "policy")
+            while "policy" not in rollout._retiring:
+                sleep(0.005)
+            assert not unload.done()
+            with pytest.raises(HTTPException) as rejected:
+                rollout.chat(policy_req)
+            assert rejected.value.status_code == 404
+        finally:
+            resume_decode.set()
+        assert active.result(timeout=10)["choices"][0]["token_ids"] == expected_policy
+        unload.result(timeout=5)
+    assert "policy" not in rollout._adapters
+
+
+def test_continuous_refill_stops_when_other_adapter_is_queued(checkpoint, tmp_path, monkeypatch):
+    path, model = checkpoint
+    adapter_path = tmp_path / "adapter"
+    _save_adapter(model, adapter_path)
+    rollout = load_server(
+        ServerSettings(
+            model=str(path),
+            served_model_name="mini",
+            dtype="float32",
+            device="cpu",
+            max_batch_size=3,
+            batch_wait_ms=10,
+        )
+    )
+    rollout.load_adapter(LoadAdapterRequest(lora_name="policy", lora_path=str(adapter_path)))
+
+    admitted = Queue()
+    decoding, release_decode = Event(), Event()
+    prefill_order: list[tuple[int, int]] = []
+    completion_order: list[str] = []
+
+    class AdmissionSignal(Condition):
+        def notify_all(self):
+            super().notify_all()
+            admitted.put(None)
+
+    def trace_forward(_model, _args, kwargs):
+        if kwargs["cache"] is None:
+            prefill_order.append(tuple(kwargs["input_ids"].shape))
+        if len(prefill_order) == 1 and kwargs["cache"] is not None and not decoding.is_set():
+            decoding.set()
+            assert release_decode.wait(timeout=10)
+
+    def run_chat(tag, adapter, prompt, budget):
+        req = ChatRequest(
+            model=adapter,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=budget,
+            temperature=0,
+            ignore_eos=True,
+            return_token_ids=True,
+        )
+        res = rollout.chat(req)["choices"][0]["token_ids"]
+        completion_order.append(tag)
+        return res
+
+    monkeypatch.setattr(rollout, "_batch_ready", AdmissionSignal())
+    rollout.base.register_forward_pre_hook(trace_forward, with_kwargs=True)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        first_mini = executor.submit(run_chat, "mini-1", "mini", "The capital", 5)
+        try:
+            assert decoding.wait(timeout=5)
+            # Queue another 'mini' request BEFORE 'policy' so 'mini' is ahead in _pending, then queue 'policy'.
+            second_mini = executor.submit(run_chat, "mini-2", "mini", "Paris", 2)
+            while not rollout._pending.get("mini"):
+                sleep(0.005)
+            policy = executor.submit(run_chat, "policy", "policy", "France is", 2)
+            while not rollout._pending.get("policy"):
+                sleep(0.005)
+        finally:
+            release_decode.set()
+        assert len(first_mini.result(timeout=10)) == 5
+        assert len(policy.result(timeout=10)) == 2
+        assert len(second_mini.result(timeout=10)) == 2
+
+    # mini-1 must NOT refill mini-2 while policy is waiting, and policy must run BEFORE mini-2.
+    assert completion_order == ["mini-1", "policy", "mini-2"]
+    assert prefill_order == [(1, 2), (1, 2), (1, 1)]
+
+
+def test_refill_prefill_failure_isolates_incoming_row_and_caps_refill_to_one(checkpoint, monkeypatch):
+    path, _ = checkpoint
+    settings = ServerSettings(
+        model=str(path), served_model_name="mini", dtype="float32", device="cpu", max_batch_size=3, batch_wait_ms=10
+    )
+    rollout = load_server(settings)
+    single = RolloutServer(replace(settings, max_batch_size=1), rollout.base, rollout.tokenizer)
+
+    def make_req(prompt, budget):
+        return ChatRequest(
+            model="mini",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=budget,
+            temperature=0,
+            ignore_eos=True,
+            return_token_ids=True,
+        )
+
+    live_req = make_req("The capital of", 6)
+    bad_req = make_req("France is", 4)
+    good_req = make_req("Paris", 4)
+    expected_live = single.chat(live_req)["choices"][0]["token_ids"]
+    expected_good = single.chat(good_req)["choices"][0]["token_ids"]
+
+    decoding, release_decode = Event(), Event()
+    refill_prefill_shapes: list[tuple[int, int]] = []
+    prefills = 0
+
+    def hook(_model, _args, kwargs):
+        nonlocal prefills
+        if kwargs["cache"] is None:
+            prefills += 1
+            if prefills > 1:
+                refill_prefill_shapes.append(tuple(kwargs["input_ids"].shape))
+            if prefills == 2:
+                raise RuntimeError("refill prefill OOM")
+        elif prefills == 1 and not decoding.is_set():
+            decoding.set()
+            assert release_decode.wait(timeout=10)
+
+    rollout.base.register_forward_pre_hook(hook, with_kwargs=True)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        live = executor.submit(rollout.chat, live_req)
+        try:
+            assert decoding.wait(timeout=5)
+            # Queue two waiting rows while 2 slots are open: refill must take at most 1 per decode step.
+            bad = executor.submit(rollout.chat, bad_req)
+            while len(rollout._pending.get("mini", ())) < 1:
+                sleep(0.005)
+            good = executor.submit(rollout.chat, good_req)
+            while len(rollout._pending.get("mini", ())) < 2:
+                sleep(0.005)
+        finally:
+            release_decode.set()
+
+        with pytest.raises(RuntimeError, match="refill prefill OOM"):
+            bad.result(timeout=10)
+        assert live.result(timeout=10)["choices"][0]["token_ids"] == expected_live
+        assert good.result(timeout=10)["choices"][0]["token_ids"] == expected_good
+
+    # Both refill prefills must have batch size 1 (capped at 1 waiting prompt per decode step).
+    assert refill_prefill_shapes == [(1, 2), (1, 1)]
+
+
+def test_merge_rows_rejects_mismatched_none_state(checkpoint):
+    _, model = checkpoint
+    ids = torch.tensor([[2, 3]])
+    mask = torch.ones_like(ids)
+    with torch.no_grad():
+        left = model(input_ids=ids, attention_mask=mask, use_cache=True, return_dict=True).cache
+        right = model(input_ids=ids, attention_mask=mask, use_cache=True, return_dict=True).cache
+    layer_idx = next(
+        i for i, layer in enumerate(left.layers) if any(v is not None for v in layer.conv_states.values())
+    )
+    state_key = next(k for k, v in left.layers[layer_idx].conv_states.items() if v is not None)
+    saved = left.layers[layer_idx].conv_states[state_key]
+    left.layers[layer_idx].conv_states[state_key] = None
+    with pytest.raises(ValueError, match="Mismatched cache state"):
+        merge_rows(left, right, width=2)
+    left.layers[layer_idx].conv_states[state_key] = saved
+    right.layers[layer_idx].conv_states[state_key] = None
+    with pytest.raises(ValueError, match="Mismatched cache state"):
+        merge_rows(left, right, width=2)
+
+
 def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
     path, model = checkpoint
     adapter_path = tmp_path / "adapter"
@@ -511,7 +748,7 @@ def test_chat_batches_coalesce_during_decode(checkpoint, tmp_path, monkeypatch):
             super().notify(n)
             admitted.put(None)
 
-    def generate(model, rows, refill, telemetry):
+    def generate(_name, rows, refill, telemetry):
         prompts = [row.prompt for row in rows]
         batches.append(prompts)
         if len(batches) == 1:

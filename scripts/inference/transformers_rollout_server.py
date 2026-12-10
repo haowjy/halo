@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -312,8 +312,9 @@ class _DecodeBatch:
         return completed, generated
 
     def merge(self, incoming: _DecodeBatch) -> None:
-        self.end = max(self.end, incoming.end)
-        merge_rows(self.cache, incoming.cache, self.end - 1)
+        new_end = max(self.end, incoming.end)
+        merge_rows(self.cache, incoming.cache, new_end - 1)
+        self.end = new_end
         self.states.extend(incoming.states)
         self.input_ids = torch.cat((self.input_ids, incoming.input_ids))
         self.position_ids = torch.cat((self.position_ids, incoming.position_ids))
@@ -478,6 +479,8 @@ class RolloutServer:
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
         self._pending: defaultdict[str, deque[tuple[DecodeRow, float]]] = defaultdict(deque)
+        self._in_use: Counter[str] = Counter()
+        self._retiring: set[str] = set()
         self._batch_running = False
         self._peft: PeftModel | None = None
         self._adapters: dict[str, Path] = {}
@@ -539,13 +542,27 @@ class RolloutServer:
         with self._lock:
             if name not in self._adapters:
                 raise HTTPException(404, f"Unknown adapter {name!r}.")
-            if len(self._adapters) == 1:
-                self._peft.unload()
-                self._peft = None
-            else:
-                self._peft.delete_adapter(name)
-            del self._adapters[name]
-            logger.info("Unloaded adapter %s", name)
+            with self._batch_ready:
+                if name in self._retiring:
+                    raise HTTPException(409, f"Adapter {name!r} is already unloading.")
+                self._retiring.add(name)
+        try:
+            with self._batch_ready:
+                self._batch_ready.wait_for(lambda: not self._pending.get(name) and not self._in_use[name])
+            with self._lock:
+                if len(self._adapters) == 1:
+                    self._peft.unload()
+                    self._peft = None
+                else:
+                    self._peft.delete_adapter(name)
+                del self._adapters[name]
+                logger.info("Unloaded adapter %s", name)
+                with self._batch_ready:
+                    self._retiring.discard(name)
+        except BaseException:
+            with self._batch_ready:
+                self._retiring.discard(name)
+            raise
 
     def tokenize(self, prompt: str) -> list[int]:
         with self._tokenizer_lock:
@@ -619,12 +636,15 @@ class RolloutServer:
             self._validate_prompt(ids)
         name = request.model if request.model is not None else self.served_name
         choices, results = [], []
-        with self._using_model(name) as model:
+        with self._pin_model(name):
             if request.prompt_logprobs is not None:
                 if len(rows) != 1 or request.n != 1 or request.max_tokens > 1:
                     raise HTTPException(400, "Prompt rescoring needs one prompt, n=1 and max_tokens <= 1.")
-                choices.append({"index": 0, "prompt_logprobs": self._score_prompt(model, rows[0])})
+                with self._using_model(name) as model:
+                    choices.append({"index": 0, "prompt_logprobs": self._score_prompt(model, rows[0])})
             else:
+                with self._lock:
+                    self._require_model_name(name)
                 for ids in rows:
                     for _ in range(request.n):
                         # A seed identifies the request, not a single draw shared by every returned sequence.
@@ -634,7 +654,7 @@ class RolloutServer:
                             else request
                         )
                         row = DecodeRow(ids, sampling, sampling.logprobs)
-                        self._generate(model, [row])
+                        self._generate(name, [row])
                         results.append(row.result.result())
         choices.extend(
             self._completion_choice(result, i, request.logprobs is not None) for i, result in enumerate(results)
@@ -695,6 +715,21 @@ class RolloutServer:
                 self._peft.set_adapter(name)
                 yield self._peft
 
+    @contextmanager
+    def _pin_model(self, name: str) -> Iterator[None]:
+        with self._batch_ready:
+            if name in self._retiring:
+                raise HTTPException(404, f"Unknown model {name!r}.")
+            self._in_use[name] += 1
+        try:
+            yield
+        finally:
+            with self._batch_ready:
+                self._in_use[name] -= 1
+                if not self._in_use[name]:
+                    del self._in_use[name]
+                    self._batch_ready.notify_all()
+
     def _validate_prompt(self, ids: list[int]) -> None:
         if not ids or len(ids) > self.settings.max_model_len:
             raise HTTPException(400, f"Prompt must contain 1 to {self.settings.max_model_len} tokens.")
@@ -704,11 +739,13 @@ class RolloutServer:
     def _generate_chat(self, name: str, row: DecodeRow) -> Generation:
         enqueued_at = time.monotonic()
         with self._batch_ready:
+            if name in self._retiring:
+                raise HTTPException(404, f"Unknown model {name!r}.")
             if not self._batch_running:
                 Thread(target=self._drain_chat_batches, daemon=True).start()
                 self._batch_running = True
             self._pending[name].append((row, enqueued_at))
-            self._batch_ready.notify()
+            self._batch_ready.notify_all()
         return row.result.result()
 
     def _drain_chat_batches(self) -> None:
@@ -720,9 +757,11 @@ class RolloutServer:
             with self._batch_ready:
                 return sum(len(queue) for queue in self._pending.values())
 
-        def take_rows(count: int) -> list[DecodeRow]:
+        def take_rows(count: int, *, refill: bool = False) -> list[DecodeRow]:
             rows = []
             with self._batch_ready:
+                if refill and any(adapter != target and queue for adapter, queue in self._pending.items()):
+                    return rows
                 if queue := self._pending.get(target):
                     now = time.monotonic()
                     for _ in range(min(count, len(queue))):
@@ -735,6 +774,9 @@ class RolloutServer:
                         del self._pending[target]
             return rows
 
+        def refill_rows(count: int) -> list[DecodeRow]:
+            return take_rows(count, refill=True)
+
         try:
             while True:
                 with self._batch_ready:
@@ -746,31 +788,46 @@ class RolloutServer:
                     queue = self._pending[target]
                     if wait:
                         self._batch_ready.wait_for(lambda queue=queue: len(queue) >= size, timeout=wait)
+                    self._in_use[target] += 1
 
-                telemetry = _BatchTelemetry(target, pending_count)
-                rows = take_rows(size)
                 try:
-                    with self._using_model(target) as model:
-                        self._generate(model, rows, take_rows, telemetry)
-                    if telemetry.queue_waits_s or telemetry.rows_served:
-                        telemetry.log()
-                except Exception as exc:
-                    for future in tuple(in_flight):
-                        future.set_exception(exc)
+                    telemetry = _BatchTelemetry(target, pending_count)
+                    rows = take_rows(size)
+                    try:
+                        with self._lock:
+                            self._require_model_name(target)
+                        self._generate(target, rows, refill_rows, telemetry)
+                        if telemetry.queue_waits_s or telemetry.rows_served:
+                            telemetry.log()
+                    except Exception as exc:
+                        for future in tuple(in_flight):
+                            if not future.done():
+                                future.set_exception(exc)
+                finally:
+                    with self._batch_ready:
+                        self._in_use[target] -= 1
+                        if not self._in_use[target]:
+                            del self._in_use[target]
+                        if target in self._pending:
+                            self._pending[target] = self._pending.pop(target)
+                        self._batch_ready.notify_all()
         except BaseException as exc:
             with self._batch_ready:
                 pending, self._pending = self._pending, defaultdict(deque)
                 self._batch_running = False
+                self._batch_ready.notify_all()
             for future in tuple(in_flight):
-                future.set_exception(exc)
+                if not future.done():
+                    future.set_exception(exc)
             for queue in pending.values():
                 for row, _ in queue:
-                    row.result.set_exception(exc)
+                    if not row.result.done():
+                        row.result.set_exception(exc)
             raise
 
     def _generate(
         self,
-        model: PreTrainedModel | PeftModel,
+        name: str,
         rows: list[DecodeRow],
         refill: Callable[[int], list[DecodeRow]] | None = None,
         telemetry: _BatchTelemetry | None = None,
@@ -787,7 +844,8 @@ class RolloutServer:
 
         def advance(batch: _DecodeBatch) -> None:
             prefill = batch.cache is None
-            finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
+            with self._using_model(name) as model:
+                finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
             if telemetry is not None:
                 telemetry.rows_served += finished
                 telemetry.total_gen_tokens += generated
@@ -823,24 +881,27 @@ class RolloutServer:
             return None
 
         batch = prefill(rows)
-        parked = None
         while batch is not None:
-            if refill is not None and batch.resizable and parked is None:
-                slots = self.settings.max_batch_size - len(batch.states)
-                if slots and (waiting := refill(slots)):
+            if (
+                refill is not None
+                and batch.resizable
+                and len(batch.states) < self.settings.max_batch_size
+                and (waiting := refill(1))
+            ):
+                try:
                     incoming = prefill(waiting)
                     if incoming is not None:
-                        if incoming.resizable:
-                            batch.merge(incoming)
-                        else:
-                            # Keep the prefill and its sampled token; finish this cohort separately.
-                            parked = incoming
+                        batch.merge(incoming)
                         del incoming
+                except Exception as exc:
+                    for row in waiting:
+                        if not row.result.done():
+                            row.result.set_exception(exc)
             advance(batch)
             if telemetry is not None and telemetry.prefill_steps + telemetry.decode_steps >= _BATCH_SUMMARY_STEPS:
                 telemetry.log()
             if not batch.states:
-                batch, parked = parked, None
+                batch = None
 
     def _score_prompt(self, model: PreTrainedModel | PeftModel, prompt: list[int]) -> list[dict | None]:
         ids = torch.tensor([prompt], device=self.base.device)
