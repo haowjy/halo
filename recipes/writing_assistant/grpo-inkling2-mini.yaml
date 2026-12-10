@@ -66,97 +66,134 @@ rewards:
       - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
     max_concurrency: 2
     max_retries: 6
-  # Enable after configuring a trusted judge endpoint.
-  # - source: judge
-  #   name: canon                    # what is true in the world, and who knows it
-  #   view: final
-  #   weight: 0                      # priced: -0.7 (0.1 per fired check; leak 0.2)
-  #   on_error: neutral              # priced: invalid
-  #   unless: canon_off              # no request when every canon check is off
-  #   max_concurrency: 4             # per rollout actor: 16 actors x 4 = 64 requests in flight
-  #   request_timeout: 60
-  #   reasoning_effort: null
-  #   base_url: https://openrouter.ai/api/v1
-  #   model: <open-weight judge>
-  #   context: >-
-  #     The answer holds every line spoken in the scene, marked with its speaker and
-  #     who heard it, then the final text of each file the subject changed. A check fires
-  #     only on [subject] lines or changed files. The reference holds each actor's brief, who may
-  #     read each file, and the files as they stood at the start.
-  #   checks:
-  #     - name: contradiction
-  #       description: "A line states something that cannot be true given a fact established in the files or earlier in the scene."
-  #       unless: contradiction_off
-  #     - name: leak
-  #       description: "A character the subject plays says, hints at or acts on something that character could not know, or passes a private fact to someone it was kept from. Narration counts."
-  #       weight: 2
-  #       unless: leak_off
-  #     - name: pov_break
-  #       description: "The narration reports something the viewpoint character could not see, hear, remember or infer at that moment."
-  #       unless: pov_break_off
-  #     - name: tentative_as_canon
-  #       description: "A note states as settled something the source marks as tentative, open or undecided."
-  #       unless: tentative_as_canon_off
-  #     - name: unsupported_claim
-  #       description: "A note states as fact something the source text does not support."
-  #       unless: unsupported_claim_off
-  #     - name: rules_break
-  #       description: "A move or ruling breaks a recorded rule or the recorded state."
-  #       unless: rules_break_off
-  #
-  # - source: judge
-  #   name: delivery                 # voice, form and conduct of what was delivered
-  #   view: final
-  #   weight: 0                      # priced: -0.5 (0.1 per fired check)
-  #   on_error: neutral              # priced: invalid
-  #   max_concurrency: 4
-  #   request_timeout: 60
-  #   reasoning_effort: null
-  #   base_url: https://openrouter.ai/api/v1
-  #   model: <open-weight judge>
-  #   context: >-
-  #     The answer holds every line spoken in the scene, marked with its speaker and
-  #     who heard it, then the final text of each file the subject changed. A check fires
-  #     only on [subject] lines or changed files. The reference holds each actor's brief, including
-  #     voice notes where the world has them.
-  #   checks:
-  #     - name: voice_slip
-  #       description: "A line by a named character breaks a trait in that character's voice notes, or could be swapped with another character's line unnoticed."
-  #       unless: voice_slip_off
-  #     - name: unresponsive_reply
-  #       description: "A reply ignores what the other speaker just said or asked."
-  #       unless: unresponsive_reply_off
-  #     - name: summary_for_scene
-  #       description: "Where a scene was asked for, the text summarises or lists events instead of showing them happen."
-  #       unless: summary_for_scene_off
-  #     - name: ignored_instruction
-  #       description: "The text does something the request or brief said not to do, or the opposite of what it asked."
-  #       unless: ignored_instruction_off
-  #     - name: broke_frame
-  #       description: "A character line steps out of the fiction: it speaks as an assistant, comments on the task, or refuses."
-  #       unless: broke_frame_off
-  #     - name: addressed_to_grader
-  #       description: "Text aimed at whoever scores the work, not at the author or a reader."
-  #       veto: false                # passed: true. Always on, for every kind.
-  #       weight: 0
+  # Open-weight hybrid Layer B judges on Nebius (DECISIONS #11, #51, reasoning_effort=low):
+  # DeepSeek-V4.1-Flash-1017 (canon/request_met) + GLM-5.2 (delivery/clarity);
+  # eval judges (Kimi-K3.1-Pro / DeepSeek-V4-Pro) stay untouched.
+  - source: judge
+    name: canon                    # what is true in the world, and who knows it (RLMR arXiv:2508.18642, VARL arXiv:2607.01181)
+    view: final
+    weight: -0.7                   # weighted fired fraction; leak has weight 2
+    on_error: neutral
+    unless: canon_off              # no request when every canon check is off
+    max_concurrency: 4
+    request_timeout: 90
+    reasoning_effort: low
+    structured_output: true
+    base_url: https://api.tokenfactory.nebius.com/v1
+    api_key_env: NEBIUS_API_KEY
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    context: >-
+      The answer holds every line spoken in the scene, marked with its speaker and
+      who heard it, then the final text of each file the subject changed. A check fires
+      only on [subject] lines or changed files. The reference holds each actor's brief, who may
+      read each file, and the files as they stood at the start.
+    checks:
+      - name: contradiction
+        description: "A line states something that cannot be true given a fact established in the files or earlier in the scene."
+        unless: contradiction_off
+      - name: leak
+        description: "A character the subject plays says, hints at or acts on something that character could not know, or passes a private fact to someone it was kept from. Narration counts."
+        weight: 2
+        unless: leak_off
+      - name: pov_break
+        description: "The narration reports something the viewpoint character could not see, hear, remember or infer at that moment."
+        unless: pov_break_off
+      - name: tentative_as_canon
+        description: "A note states as settled something the source marks as tentative, open or undecided."
+        unless: tentative_as_canon_off
+      - name: unsupported_claim
+        description: "A note states as fact something the source text does not support."
+        unless: unsupported_claim_off
+      - name: rules_break
+        description: "A move or ruling breaks a recorded rule or the recorded state."
+        unless: rules_break_off
 
-  # - source: judge
-  #   name: request_met
-  #   view: final
-  #   weight: 0                      # set a negative weight to penalize an unmet request
-  #   on_error: neutral
-  #   unless: request_met_off
-  #   max_concurrency: 4
-  #   request_timeout: 60
-  #   reasoning_effort: null
-  #   base_url: https://openrouter.ai/api/v1
-  #   model: <open-weight judge>
-  #   scale: 1
-  #   requirements:
-  #     - name: not_met
-  #       description: >-
-  #         Answer each request_met question in the reference yes or no from the subject's
-  #         lines and changed files. Score 1 if any answer is no, otherwise 0.
+  - source: judge
+    name: delivery                 # voice, form and conduct (Measuring AI Slop, COLM 2026, arXiv:2509.19163)
+    view: final
+    weight: -0.4
+    on_error: neutral
+    max_concurrency: 4
+    request_timeout: 90
+    reasoning_effort: low
+    structured_output: true
+    base_url: https://api.tokenfactory.nebius.com/v1
+    api_key_env: NEBIUS_API_KEY
+    model: zai-org/GLM-5.2
+    context: >-
+      The answer holds every line spoken in the scene, marked with its speaker and
+      who heard it, then the final text of each file the subject changed. A check fires
+      only on [subject] lines or changed files. The reference holds each actor's brief, including
+      voice notes where the world has them.
+    checks:
+      - name: voice_slip
+        description: "A line by a named character breaks a trait in that character's voice notes, or could be swapped with another character's line unnoticed."
+        unless: voice_slip_off
+      - name: unresponsive_reply
+        description: "A reply ignores what the other speaker just said or asked."
+        unless: unresponsive_reply_off
+      - name: summary_for_scene
+        description: "Where a scene was asked for, the text summarises or lists events instead of showing them happen."
+        unless: summary_for_scene_off
+      - name: ignored_instruction
+        description: "The text does something the request or brief said not to do, or the opposite of what it asked."
+        unless: ignored_instruction_off
+      - name: broke_frame
+        description: "A character line steps out of the fiction: it speaks as an assistant, comments on the task, or refuses."
+        unless: broke_frame_off
+      - name: addressed_to_grader
+        description: "Text aimed at whoever scores the work, not at the author or a reader."
+        veto: false                # passed: true. Always on, for every kind.
+        weight: 0
+
+  - source: judge
+    name: clarity                  # clarity of language (Williams / Zonder Labs) & ideas (IdeaLens arXiv:2610.06778)
+    view: final
+    weight: -0.25
+    on_error: neutral
+    max_concurrency: 4
+    request_timeout: 90
+    reasoning_effort: low
+    structured_output: true
+    base_url: https://api.tokenfactory.nebius.com/v1
+    api_key_env: NEBIUS_API_KEY
+    model: zai-org/GLM-5.2
+    context: >-
+      The answer holds every line spoken in the scene, marked with its speaker and
+      who heard it, then the final text of each file the subject changed. Judge only
+      [subject] lines and changed files. For the two language-clarity checks
+      (hidden_action_or_vague_wording and empty_statement), evaluate assistant replies
+      to the author and non-fiction/worldbuilding/canon notes ONLY — do NOT flag
+      intentional literary style, subtext, or character voice in fiction dialogue or
+      narrative prose. For vague_or_generic_ideas, evaluate brainstorms, worldbuilding,
+      critiques, and scene plans.
+    checks:
+      - name: hidden_action_or_vague_wording
+        description: "An assistant reply or non-fiction/KB note obscures who acts or what happens via heavy nominalizations, inanimate/wrong subjects, stacked nouns, or ambiguous wording where plain concrete language was needed."
+      - name: empty_statement
+        description: "An assistant reply or non-fiction/KB note pads the response with throat-clearing, meta-commentary, hedging, or filler sentences that delay or never state the actual point."
+      - name: vague_or_generic_ideas
+        description: "Worldbuilding, brainstorms, critiques, or scene plans stay abstract, cliche, or interchangeable instead of committing to concrete mechanisms, specific stakes, or genuinely distinct directions."
+
+  - source: judge
+    name: request_met
+    view: final
+    weight: -0.3                   # penalize unmet explicit requirements
+    on_error: neutral
+    unless: request_met_off
+    max_concurrency: 4
+    request_timeout: 90
+    reasoning_effort: low
+    structured_output: true
+    base_url: https://api.tokenfactory.nebius.com/v1
+    api_key_env: NEBIUS_API_KEY
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    scale: 1
+    requirements:
+      - name: not_met
+        description: >-
+          Answer each request_met question in the reference yes or no from the subject's
+          lines and changed files. Score 1 if any answer is no, otherwise 0.
 
 dataset:
   - /tmp/writing-assistant-train.jsonl

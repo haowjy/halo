@@ -634,9 +634,9 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     assert rollout.request_timeout == 2400
     assert rollout.episode_timeout == 2400
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
-    assert judges.keys() == {"canon", "delivery", "request_met"}
+    assert judges.keys() == {"canon", "delivery", "clarity", "request_met"}
     assert judges["canon"].unless == "canon_off"
-    assert {(term.max_concurrency, term.request_timeout) for term in judges.values()} == {(4, 60)}
+    assert {(term.max_concurrency, term.request_timeout) for term in judges.values()} == {(4, 90)}
 
 
 def test_must_not_contain_ignores_chat_on_writing_tasks(play):
