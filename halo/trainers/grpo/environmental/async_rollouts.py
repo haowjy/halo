@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any
 
 import ray
+import requests
 import torch
 from transformers import TrainerCallback
 from trl.extras.profiling import profiling_context
@@ -23,13 +24,13 @@ from halo.checkpoint.atomic import atomic_torch_save
 from halo.checkpoint.format import PREFETCH_PENDING_PREFIX, prefetch_pending_filename
 from halo.checkpoint.parallel.reading import consensus_read
 from halo.diagnostics.phase_timers import Phase
-from halo.environments.rollout_config import resolve_reasoning_end_token_id
+from halo.environments.rollout_config import TRANSFORMERS_BACKEND, resolve_reasoning_end_token_id
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.environments.rollouts.ray_actors import RolloutManager, ray_init_kwargs
 from halo.environments.rollouts.rollout_pool import RolloutPoolPlan, resolve_rollout_pool
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.runtime.consensus import DeferredRankFailure, rank_consensus
+from halo.runtime.consensus import DeferredRankFailure, rank0_verdict, rank_consensus
 from halo.runtime.ranks import (
     get_global_rank,
     get_global_world_size,
@@ -101,6 +102,10 @@ class AsyncRolloutMixin:
     _adapter_sync: AdapterSync | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
+    # Colocated single-GPU sleep/wake state (active only when colocated_rollout_sleep=True and backend='transformers').
+    _colocated_rollout_asleep: bool = False
+    _trainer_model_offloaded: bool = False
+    _trainer_model_device: torch.device | None = None
 
     def _init_async_state(self):
         self._rollout_manager = None
@@ -132,6 +137,96 @@ class AsyncRolloutMixin:
         self._last_pushed_step = -1
         self._rollout_start_callback = None
         self._rollout_generation_started = False
+        self._colocated_rollout_asleep = False
+        self._trainer_model_offloaded = False
+        self._trainer_model_device = None
+
+    @property
+    def _colocated_rollout_sleep_active(self) -> bool:
+        return (
+            self.async_config.colocated_rollout_sleep
+            and self.async_config.rollout_backend == TRANSFORMERS_BACKEND
+        )
+
+    def _resolve_trainer_model_device(self) -> torch.device:
+        if hasattr(self, "accelerator") and getattr(self.accelerator, "device", None) is not None:
+            return torch.device(self.accelerator.device)
+        first_param = next(self.model.parameters(), None)
+        if first_param is not None:
+            return first_param.device
+        return torch.device("cpu")
+
+    def _offload_trainer_model(self) -> None:
+        """Move trainer weights to CPU and release cached CUDA blocks so the colocated rollout server fits."""
+        if self._trainer_model_offloaded:
+            return
+        device = self._resolve_trainer_model_device()
+        self._trainer_model_device = device
+        self.model.to("cpu")
+        ref_model = getattr(self, "ref_model", None)
+        if ref_model is not None:
+            ref_model.to("cpu")
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+        self._trainer_model_offloaded = True
+
+    def _reload_trainer_model(self) -> None:
+        """Restore offloaded trainer weights back to the training device."""
+        if not self._trainer_model_offloaded:
+            return
+        target = self._trainer_model_device or self._resolve_trainer_model_device()
+        self.model.to(target)
+        ref_model = getattr(self, "ref_model", None)
+        if ref_model is not None:
+            ref_model.to(target)
+        self._trainer_model_offloaded = False
+
+    def _post_rollout_power(self, endpoint: str, payload: dict[str, Any] | None = None) -> None:
+        """COLLECTIVE. Send POST /sleep or POST /wake to every configured rollout server from global rank 0."""
+        urls = self.async_config.get_server_urls()
+        timeout = self.async_config.rollout_connection_timeout
+
+        def send_all() -> None:
+            for url in urls:
+                target = f"{url.rstrip('/')}{endpoint}"
+                try:
+                    kwargs: dict[str, Any] = {"timeout": timeout}
+                    if payload is not None:
+                        kwargs["json"] = payload
+                    resp = requests.post(target, **kwargs)
+                    resp.raise_for_status()
+                except requests.exceptions.HTTPError as exc:
+                    status = exc.response.status_code if exc.response is not None else "?"
+                    body = exc.response.text[:500] if exc.response is not None else ""
+                    raise RuntimeError(f"Rollout server {target} returned HTTP {status}: {body}") from exc
+                except requests.exceptions.RequestException as exc:
+                    raise RuntimeError(f"Rollout server {target} request failed: {exc}") from exc
+
+        rank0_verdict(send_all, f"Colocated rollout server POST {endpoint}")
+
+    def _prepare_colocated_rollout(self) -> None:
+        """COLLECTIVE. Offload trainer weights and wake rollout servers before adapter sync or rollout collection."""
+        if not self._colocated_rollout_sleep_active:
+            return
+        if self._trainer_model_offloaded and not self._colocated_rollout_asleep:
+            return
+        self._offload_trainer_model()
+        device = self._trainer_model_device or self._resolve_trainer_model_device()
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+        self._post_rollout_power("/wake")
+        self._colocated_rollout_asleep = False
+
+    def _finish_colocated_rollout(self) -> None:
+        """COLLECTIVE. Sleep rollout servers and reload trainer weights onto the training device."""
+        if not self._colocated_rollout_sleep_active:
+            return
+        if not self._colocated_rollout_asleep:
+            self._post_rollout_power("/sleep", payload={"level": 1})
+            self._colocated_rollout_asleep = True
+        self._reload_trainer_model()
 
     def _reset_prefetch_queues(self) -> None:
         """Queues for the next worker. At most ``prefetch_depth`` rounds are submitted and unconsumed, so no put on
@@ -360,6 +455,7 @@ class AsyncRolloutMixin:
                 self._adapter_sync.recover(self._weight_sync_client)
             return False
         self._form_weight_sync_group()
+        self._prepare_colocated_rollout()
         with profiling_context(self, "weight_sync"), self._phase_timers.span(Phase.SYNC, "host"):
             if self._adapter_sync is None:
                 sync_trainer_weights(
@@ -683,6 +779,8 @@ class AsyncRolloutMixin:
 
         if self._adapter_sync is not None:
             self._adapter_sync.reset()
+        if self._trainer_model_offloaded:
+            self._reload_trainer_model()
 
         self._loop = None
         # Re-arm: a second train() rebuilds the components above and needs a fresh push to the

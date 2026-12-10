@@ -280,10 +280,13 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             # A wedged prefetch is fenced before the synchronous fallback: peers that hit are already
             # waiting here, and a full fallback round can outlast DIST_NCCL_TIMEOUT_MINUTES.
             self._batch_errors.reject()
-            if collects and rollout_results is None:
-                rollout_results = self._loop.run_until_complete(
-                    self._rollout_manager.collect_rollouts(expanded_prompts, expanded_contexts)
-                )
+            if rollout_results is None:
+                self._prepare_colocated_rollout()
+                if collects:
+                    rollout_results = self._loop.run_until_complete(
+                        self._rollout_manager.collect_rollouts(expanded_prompts, expanded_contexts)
+                    )
+                self._finish_colocated_rollout()
 
         # Popped prefetch_depth steps later, that many steps stale (the IS ratio corrects it); a cold round
         # rolls out twice.
@@ -352,6 +355,8 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         has no forward to consume it."""
         if self._is_noop_slot(model, inputs):
             return self._noop_loss()
+        if self._colocated_rollout_sleep_active and self._trainer_model_offloaded:
+            self._finish_colocated_rollout()
         if self._routing_injector is not None and model.training and isinstance(inputs, dict):
             self._arm_loss_forward_replay(inputs)
         return super().compute_loss(

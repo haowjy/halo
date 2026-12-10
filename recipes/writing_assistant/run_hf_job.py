@@ -64,12 +64,18 @@ def _write_effective_config(
     *,
     resolved_model: str,
     dataset: str | None = None,
+    colocated_single_gpu: bool = False,
 ) -> Path:
-    """Write a job-scoped YAML config with resolved model_name_or_path and optional dataset override."""
+    """Write a job-scoped YAML config with resolved model_name_or_path and optional overrides."""
     effective = dict(cfg)
     effective["model_name_or_path"] = resolved_model
     if dataset is not None:
         effective["dataset"] = [dataset]
+    if colocated_single_gpu:
+        effective["enable_prefetch"] = False
+        effective["colocated_rollout_sleep"] = True
+        if int(effective.get("prefetch_depth", 1)) > 1:
+            effective["prefetch_depth"] = 1
     config_path = output_dir / "log" / "effective_config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(yaml.safe_dump(effective, sort_keys=False), encoding="utf-8")
@@ -383,12 +389,20 @@ def _post_json(url: str, payload: dict[str, Any], *, timeout_s: float = 120.0) -
         return json.loads(resp.read().decode("utf-8"))
 
 
-def verify_adapter_via_server(base_url: str, adapter_dir: Path, *, timeout_s: float = 180.0) -> dict[str, Any]:
+def verify_adapter_via_server(
+    base_url: str,
+    adapter_dir: Path,
+    *,
+    timeout_s: float = 180.0,
+    wake_first: bool = False,
+) -> dict[str, Any]:
     """Verify the saved PEFT adapter using the still-running rollout server instead of reloading the base model."""
     print(f"[run_hf_job] Verifying adapter {adapter_dir} via live rollout server {base_url}", flush=True)  # noqa: T201
     lora_b_count, nonzero_lora_b, max_lora_b_norm = _check_adapter_lora_b_on_disk(adapter_dir)
     adapter_name = f"verify_{int(time.time())}"
     base = base_url.rstrip("/")
+    if wake_first:
+        _post_json(f"{base}/wake", {}, timeout_s=timeout_s)
     _post_json(
         f"{base}/v1/load_lora_adapter",
         {"lora_name": adapter_name, "lora_path": str(adapter_dir)},
@@ -479,7 +493,10 @@ def run_job(args: argparse.Namespace) -> int:
         output_dir,
         resolved_model=model,
         dataset=args.dataset,
+        colocated_single_gpu=args.colocated_single_gpu,
     )
+    trainer_gpu = "0" if args.colocated_single_gpu else str(args.trainer_gpu)
+    rollout_gpu = "0" if args.colocated_single_gpu else str(args.rollout_gpu)
 
     pad_token = args.pad_token if args.pad_token is not None else cfg.get("pad_token")
     rollout_url = args.rollout_server_url or cfg.get("rollout_server_url") or "http://127.0.0.1:8000"
@@ -552,9 +569,9 @@ def run_job(args: argparse.Namespace) -> int:
     ]
 
     server_env = os.environ.copy()
-    server_env["CUDA_VISIBLE_DEVICES"] = str(args.rollout_gpu)
+    server_env["CUDA_VISIBLE_DEVICES"] = rollout_gpu
     trainer_env = os.environ.copy()
-    trainer_env["CUDA_VISIBLE_DEVICES"] = str(args.trainer_gpu)
+    trainer_env["CUDA_VISIBLE_DEVICES"] = trainer_gpu
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
     trainer_env.setdefault("WA_EPISODE_LOG", str(log_dir / "episodes.jsonl"))
@@ -567,7 +584,7 @@ def run_job(args: argparse.Namespace) -> int:
     log_streamer = _LogStreamer(trainer_log_path, start_offset=trainer_log_offset)
     try:
         telemetry.start()
-        print(f"[run_hf_job] Starting rollout server on GPU {args.rollout_gpu}: {' '.join(server_cmd)}", flush=True)  # noqa: T201
+        print(f"[run_hf_job] Starting rollout server on GPU {rollout_gpu}: {' '.join(server_cmd)}", flush=True)  # noqa: T201
         with server_log_path.open("ab") as server_log_handle:
             server_proc = subprocess.Popen(  # noqa: S603 - controlled argv
                 server_cmd,
@@ -577,7 +594,7 @@ def run_job(args: argparse.Namespace) -> int:
             )
             _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
 
-            print(f"[run_hf_job] Starting trainer on GPU {args.trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
+            print(f"[run_hf_job] Starting trainer on GPU {trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
             with trainer_log_path.open("ab") as trainer_log_handle:
                 trainer_proc = subprocess.Popen(  # noqa: S603 - controlled argv
                     trainer_cmd,
@@ -619,7 +636,11 @@ def run_job(args: argparse.Namespace) -> int:
             if rc == 0 and args.verify_adapter:
                 adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
                 if server_proc.poll() is None:
-                    verify_adapter_via_server(server_base_url, adapter_dir)
+                    verify_adapter_via_server(
+                        server_base_url,
+                        adapter_dir,
+                        wake_first=args.colocated_single_gpu,
+                    )
                 else:
                     verify_adapter(model, adapter_dir, device=args.verify_device)
     finally:
@@ -648,6 +669,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rollout-server-url", help="Override rollout_server_url from config.")
     parser.add_argument("--trainer-gpu", default="0", help="CUDA_VISIBLE_DEVICES for the trainer (default: 0).")
     parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for the rollout server (default: 1).")
+    parser.add_argument(
+        "--colocated-single-gpu",
+        action="store_true",
+        help=(
+            "Run rollout server and trainer on GPU 0 with colocated /sleep + /wake "
+            "(forces enable_prefetch=false, colocated_rollout_sleep=true, and wakes the server before --verify-adapter)."
+        ),
+    )
     parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--batch-wait-ms", type=float, default=75.0)
     parser.add_argument(

@@ -486,6 +486,15 @@ class AsyncRolloutConfig(
             "See agent-docs/training-methods/async-grpo/setup.md#multiple-servers-and-prefetch."
         },
     )
+    colocated_rollout_sleep: bool = field(
+        default=False,
+        metadata={
+            "help": "Colocated single-GPU rollout/trainer time-sharing for rollout_backend='transformers': "
+            "offload the trainer model to CPU and wake the rollout server (POST /wake) before adapter sync "
+            "and rollout generation, then sleep the rollout server (POST /sleep) and reload the trainer "
+            "model to CUDA before training. Mutually exclusive with enable_prefetch."
+        },
+    )
     model_name: str | None = field(
         default=RolloutConfig.model_name,
         metadata={
@@ -542,6 +551,19 @@ class AsyncRolloutConfig(
         )
         require_int(owner, ge=0, le=65535, rollout_group_port=self.rollout_group_port)
         self._validate_rollout_servers(owner)
+        if self.colocated_rollout_sleep and self.prefetch_active():
+            raise ValueError(
+                f"{owner}: colocated_rollout_sleep=True cannot be combined with prefetch "
+                "(enable_prefetch=True or multiple rollout servers with enable_prefetch unset): "
+                "sleeping the rollout server during training is mutually exclusive with concurrent prefetch. "
+                "Set enable_prefetch: false or colocated_rollout_sleep: false."
+            )
+        if self.colocated_rollout_sleep and self.isr_engine_reference:
+            raise ValueError(
+                f"{owner}: colocated_rollout_sleep=True cannot be combined with isr_engine_reference=True: "
+                "the rollout server is put to sleep before batch construction rescores rows on the engine. "
+                "Disable one of them."
+            )
         # Above 1 the depth sizes the prefetch pipeline; without one it would parse and hold no round.
         if self.prefetch_depth > 1 and not self.prefetch_active():
             why = (
