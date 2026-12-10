@@ -578,6 +578,10 @@ def run_job(args: argparse.Namespace) -> int:
     server_env["CUDA_VISIBLE_DEVICES"] = rollout_gpu
     trainer_env = os.environ.copy()
     trainer_env["CUDA_VISIBLE_DEVICES"] = trainer_gpu
+    if args.colocated_single_gpu:
+        # Allow cuMemUnmap to release 50 GB weight segments on /sleep and trainer offload even if a small tensor remains.
+        server_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        trainer_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
     trainer_env.setdefault("WA_EPISODE_LOG", str(log_dir / "episodes.jsonl"))

@@ -630,6 +630,9 @@ class RolloutServer:
                     gc.collect()
                     with torch.cuda.device(self._home_device):
                         torch.cuda.empty_cache()
+                        alloc_gb = torch.cuda.memory_allocated(self._home_device) / (1024**3)
+                        res_gb = torch.cuda.memory_reserved(self._home_device) / (1024**3)
+                    logger.info("Rollout server asleep: cuda allocated=%.2f GiB reserved=%.2f GiB", alloc_gb, res_gb)
                 with self._batch_ready:
                     self._power_state = "asleep"
 
@@ -740,6 +743,14 @@ class RolloutServer:
         elif self._peft is not None:
             # No compatible slot on the PEFT model.
             return
+
+        # Release any existing static cache + CUDA graph pool before allocating the replacement decoder.
+        if self._decoder is not None:
+            self._decoder = None
+            if self.base.device.type == "cuda":
+                gc.collect()
+                with torch.cuda.device(self.base.device):
+                    torch.cuda.empty_cache()
 
         ids = torch.zeros((1, 1), device=self.base.device, dtype=torch.long)
         try:

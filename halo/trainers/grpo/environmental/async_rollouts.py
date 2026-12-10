@@ -3,6 +3,7 @@ checkpoint carries the submitted rounds a resume submits again."""
 
 import asyncio
 import contextlib
+import gc
 import logging
 import math
 import os
@@ -167,8 +168,12 @@ class AsyncRolloutMixin:
         if ref_model is not None:
             ref_model.to("cpu")
         if device.type == "cuda":
+            gc.collect()
             with torch.cuda.device(device):
                 torch.cuda.empty_cache()
+                alloc_gb = torch.cuda.memory_allocated(device) / (1024**3)
+                res_gb = torch.cuda.memory_reserved(device) / (1024**3)
+            logger.info(f"Offloaded trainer model to CPU: cuda allocated={alloc_gb:.2f} GiB reserved={res_gb:.2f} GiB")
         self._trainer_model_offloaded = True
 
     def _reload_trainer_model(self) -> None:
@@ -214,8 +219,12 @@ class AsyncRolloutMixin:
         self._offload_trainer_model()
         device = self._trainer_model_device or self._resolve_trainer_model_device()
         if device.type == "cuda":
+            gc.collect()
             with torch.cuda.device(device):
                 torch.cuda.empty_cache()
+                alloc_gb = torch.cuda.memory_allocated(device) / (1024**3)
+                res_gb = torch.cuda.memory_reserved(device) / (1024**3)
+            logger.info(f"Offloaded trainer model to CPU: cuda allocated={alloc_gb:.2f} GiB reserved={res_gb:.2f} GiB")
         self._post_rollout_power("/wake")
         self._colocated_rollout_asleep = False
 
