@@ -171,8 +171,8 @@ rollout_max_episode_tokens: 32768
 rollout_max_tokens: 8192
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 1800
-episode_timeout: 1800
+request_timeout: 2400
+episode_timeout: 2400
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 24
 

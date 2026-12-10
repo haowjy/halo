@@ -631,8 +631,8 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
         "medium": (8000, 0.01),
         "high": (16000, 0.01),
     }
-    assert rollout.request_timeout == 1800
-    assert rollout.episode_timeout == 1800
+    assert rollout.request_timeout == 2400
+    assert rollout.episode_timeout == 2400
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "request_met"}
     assert judges["canon"].unless == "canon_off"
