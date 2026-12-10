@@ -26,10 +26,12 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -43,18 +45,20 @@ from halo.environments.episodes.episode_keys import SOLVE_RATE_KEY
 from halo.environments.episodes.messages import Message
 from halo.environments.episodes.reasoning_effort import EpisodeEffort, efforts_by_level
 from halo.environments.rollout_config import RolloutConfig
+from halo.environments.rollouts.engine_wire import turn_from_chat_completion, with_cut_call_as_written
 from halo.environments.rollouts.episode_loop import (
     TurnGeneration,
     describe_exception,
+    generate_turn,
     is_context_overflow,
     play_episode,
 )
 from halo.environments.rollouts.eval_runner import (
     _bind_eval_effort,
+    _detokenize,
+    _is_terminal_for_eval,
+    _written_body_fields,
     resolve_request_seed,
-)
-from halo.environments.rollouts.eval_runner import (
-    _request_turn as _eval_request_turn,
 )
 from halo.inference.openai_client import REQUEST_TIMEOUT_SECONDS, build_openai_client, chat_completion
 from recipes.writing_assistant.compaction import Compaction
@@ -199,6 +203,50 @@ def _mean_std(values: Sequence[float]) -> tuple[float | None, float | None]:
         return mean, 0.0
     var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
     return mean, math.sqrt(max(0.0, var))
+
+
+def _percentile(values: Sequence[float], q: float) -> float | None:
+    if not values:
+        return None
+    xs = sorted(float(v) for v in values)
+    if len(xs) == 1:
+        return xs[0]
+    pos = q * (len(xs) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return xs[lo]
+    frac = pos - lo
+    return xs[lo] * (1.0 - frac) + xs[hi] * frac
+
+
+def _extract_turn_usage(data: Mapping[str, Any], *, finish_reason: str | None, wall_s: float) -> dict[str, Any]:
+    """Extract normalized per-turn token and cost accounting from a chat-completion response."""
+    usage = data.get("usage")
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    prompt_tokens = int(usage_map.get("prompt_tokens") or 0)
+    completion_tokens = int(usage_map.get("completion_tokens") or 0)
+    details = usage_map.get("completion_tokens_details")
+    raw_reasoning = (
+        details.get("reasoning_tokens")
+        if isinstance(details, Mapping) and details.get("reasoning_tokens") is not None
+        else usage_map.get("reasoning_tokens")
+    )
+    reasoning_tokens = int(raw_reasoning) if raw_reasoning is not None else 0
+    visible_tokens = max(0, completion_tokens - reasoning_tokens)
+    raw_cost = usage_map.get("cost")
+    if raw_cost is None:
+        raw_cost = data.get("cost")
+    cost = float(raw_cost) if raw_cost is not None else 0.0
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "visible_tokens": visible_tokens,
+        "finish_reason": finish_reason or "",
+        "cost": cost,
+        "wall_s": round(max(0.0, wall_s), 4),
+    }
 
 
 def _wilson_ci95(hits: int, total: int) -> list[float] | None:
@@ -889,6 +937,19 @@ def _summarize_run(
         "trigram_repetition_rate_delta_mean": deg_rep_delta,
     }
 
+    comp_toks = _vals("total_completion_tokens")
+    max_turn_comp_toks = _vals("max_turn_completion_tokens")
+    costs = _vals("total_cost")
+    mean_comp_toks, _ = _mean_std(comp_toks)
+    mean_max_turn_comp_toks, _ = _mean_std(max_turn_comp_toks)
+    tokens_summary = {
+        "mean_completion_tokens": mean_comp_toks,
+        "p95_completion_tokens": _percentile(comp_toks, 0.95),
+        "mean_max_turn_completion_tokens": mean_max_turn_comp_toks,
+        "p95_max_turn_completion_tokens": _percentile(max_turn_comp_toks, 0.95),
+        "total_cost": sum(costs) if costs else 0.0,
+    }
+
     by_world: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     by_builder: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for r in valid_records:
@@ -931,6 +992,7 @@ def _summarize_run(
             "meld_p_ai_above_half_rate": meld_above_half,
             "tom_probe_count": sum(1 for r in valid_records if r.get("tom_probe") is not None),
             "turn_degradation": turn_degradation_summary,
+            "tokens": tokens_summary,
         },
         "per_world": _slice_stats(by_world),
         "per_builder": _slice_stats(by_builder),
@@ -1016,6 +1078,7 @@ async def _run_episode(
     ctx = {k: row[k] for k in CONTEXT_FIELDS if k in row}
     bound_ctx, effort = _bind_eval_effort(env, row["prompt"], ctx, rollout)
     turn_observations: list[list[dict[str, Any]]] = []
+    turns_usage: list[dict[str, Any]] = []
     seed_iter = (resolve_request_seed(ep_seed, row_idx, repeat_idx, req_i) for req_i in itertools.count())
 
     async def _request_turn(
@@ -1025,7 +1088,40 @@ async def _run_episode(
         tools: list[dict[str, Any]] | None,
     ) -> TurnGeneration:
         turn_observations.append(list(messages))
-        return await _eval_request_turn(client, {"seed": next(seed_iter)}, messages, turn, turn_effort, tools)
+        extra_body = {"seed": next(seed_iter)}
+        attempt_usage: dict[str, Any] = {}
+
+        async def _chat_turn_once() -> TurnGeneration:
+            keywords, nested = _written_body_fields(turn, turn_effort.level, messages, tools or None)
+            t0 = time.monotonic()
+            completion = await chat_completion(
+                client,
+                **keywords,
+                timeout=turn.request_timeout,
+                extra_body={**nested, **extra_body},
+            )
+            wall_s = max(0.0, time.monotonic() - t0)
+            data = completion.model_dump() if hasattr(completion, "model_dump") else completion
+            gen = turn_from_chat_completion(data, turn)
+            gen = await with_cut_call_as_written(gen, turn, partial(_detokenize, client, turn), "eval episode")
+            attempt_usage.clear()
+            attempt_usage.update(_extract_turn_usage(data, finish_reason=gen.finish_reason, wall_s=wall_s))
+            return gen
+
+        try:
+            gen = await generate_turn(
+                _chat_turn_once,
+                turn,
+                retry_on=(APIStatusError,),
+                giveup=_is_terminal_for_eval,
+                log_prefix="eval episode",
+            )
+        except Exception:
+            logger.warning("generation failed, ending episode early", exc_info=True)
+            raise
+        if attempt_usage:
+            turns_usage.append(attempt_usage)
+        return gen
 
     played = await play_episode(
         env,
@@ -1135,6 +1231,15 @@ async def _run_episode(
         "final_answer": final_answer,
         "changed_files": changed_files,
         "turns_log": snapshot.get("turns_log") or [],
+        "turns_usage": turns_usage,
+        "total_prompt_tokens": sum(t["prompt_tokens"] for t in turns_usage),
+        "total_completion_tokens": sum(t["completion_tokens"] for t in turns_usage),
+        "total_reasoning_tokens": sum(t["reasoning_tokens"] for t in turns_usage),
+        "total_visible_tokens": sum(t["visible_tokens"] for t in turns_usage),
+        "max_turn_completion_tokens": max((t["completion_tokens"] for t in turns_usage), default=0),
+        "max_turn_reasoning_tokens": max((t["reasoning_tokens"] for t in turns_usage), default=0),
+        "max_turn_prompt_tokens": max((t["prompt_tokens"] for t in turns_usage), default=0),
+        "total_cost": sum(t["cost"] for t in turns_usage),
         "turn_degradation": turn_degradation,
         "tom_probe": tom_probe,
         "metrics": metrics,
@@ -1168,6 +1273,8 @@ def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssist
         env_kwargs["compaction_mode"] = args.compaction_mode
     if args.max_length_cutoff_recoveries is not None:
         env_kwargs["max_length_cutoff_recoveries"] = args.max_length_cutoff_recoveries
+    if args.reasoning_effort is not None:
+        env_kwargs["reasoning_effort"] = args.reasoning_effort
 
     if args.no_meld:
         env_kwargs["meld_weight"] = 0.0
@@ -2822,6 +2929,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Sampling temperature (defaults to training config or 0.7).",
+    )
+    p_run.add_argument(
+        "--reasoning-effort",
+        choices=("low", "medium", "high"),
+        default=None,
+        help="Optional reasoning effort level (low/medium/high; defaults to training config or unset).",
     )
     p_run.add_argument("--concurrency", type=int, default=4, help="Max concurrent episodes.")
     p_run.add_argument(

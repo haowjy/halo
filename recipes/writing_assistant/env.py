@@ -949,8 +949,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         token_metrics: dict[str, float] = {}
         if prompt_tok_counts:
             token_metrics["episode/prompt_tokens"] = float(sum(prompt_tok_counts))
+            token_metrics["episode/max_turn_prompt_tokens"] = float(max(prompt_tok_counts))
         if completion_tok_counts:
             token_metrics["episode/completion_tokens"] = float(sum(completion_tok_counts))
+            token_metrics["episode/max_turn_completion_tokens"] = float(max(completion_tok_counts))
         outcomes = {
             **gate_metrics,
             **meld_metrics,
@@ -999,6 +1001,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 ],
                 "subject_finish_reasons": [call.finish_reason for call in episode.calls if call.endpoint == "halo"],
                 "reasoning_chars_per_turn": [len(call.reasoning) for call in episode.calls if call.endpoint == "halo"],
+                "prompt_tokens_per_turn": prompt_tok_counts,
+                "completion_tokens_per_turn": completion_tok_counts,
+                **({"max_turn_prompt_tokens": max(prompt_tok_counts)} if prompt_tok_counts else {}),
+                **({"max_turn_completion_tokens": max(completion_tok_counts)} if completion_tok_counts else {}),
                 **outcomes,
             }
         )
