@@ -647,7 +647,7 @@ class RolloutServer:
 
     def load_adapter(self, request: LoadAdapterRequest) -> None:
         name, path = request.lora_name, Path(request.lora_path)
-        with self._decode_lock, self._lock:
+        with self._rebuild_lock(), self._lock:
             if (
                 name == self.served_name
                 or (self.settings.compile_decode and name == ACTIVE_ADAPTER)
@@ -684,7 +684,7 @@ class RolloutServer:
         try:
             with self._batch_ready:
                 self._batch_ready.wait_for(lambda: not self._pending.get(name) and not self._in_use[name])
-            with self._decode_lock, self._lock:
+            with self._rebuild_lock(), self._lock:
                 if len(self._adapters) == 1 and self._decode_adapter is None:
                     self._peft.unload()
                     self._peft = None
@@ -703,6 +703,13 @@ class RolloutServer:
             with self._batch_ready:
                 self._retiring.discard(name)
             raise
+
+    def _rebuild_lock(self) -> Lock | nullcontext:
+        """Wait out the running batch only when this change may replace the decoder it holds."""
+        # Until the LoRA slot exists, an adapter load or the last unload rebuilds the decoder. Once it exists (it is
+        # never removed), loads and unloads only touch weights and the batch refreshes the slot under _lock each step.
+        # Waiting for the whole batch there would outlast the trainer's 120 s adapter-update timeout.
+        return self._decode_lock if self._decode_adapter is None else nullcontext()
 
     @torch.no_grad()
     def warm_decode(self) -> None:

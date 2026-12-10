@@ -1,5 +1,7 @@
 """Bucketed Inkling decode parity and graph lifetime checks on CPU."""
 
+import threading
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -10,7 +12,13 @@ from peft.tuners.lora.layer import Linear
 
 from scripts.inference.inkling2_decode_graph import ACTIVE_ADAPTER, BucketedDecode, DecodeAdapter
 from scripts.inference.probe_compile_decode import build_probe_model
-from scripts.inference.transformers_rollout_server import DecodeRow, RolloutServer, SamplingRequest, ServerSettings
+from scripts.inference.transformers_rollout_server import (
+    DecodeRow,
+    LoadAdapterRequest,
+    RolloutServer,
+    SamplingRequest,
+    ServerSettings,
+)
 
 
 @pytest.fixture
@@ -149,6 +157,27 @@ def test_in_place_lora_switch_does_not_recompile(model):
     assert not torch.allclose(outputs[0], outputs[1])
     assert not torch.allclose(outputs[1], outputs[2])
     assert torch.equal(outputs[0], outputs[3])
+
+
+def test_adapter_load_does_not_wait_for_running_batch(model, tmp_path):
+    for name in ("a1", "a2"):
+        adapter = get_peft_model(deepcopy(model), LoraConfig(r=2, lora_alpha=3, target_modules=["q_proj.linear"]))
+        adapter.save_pretrained(tmp_path / name)
+    settings = ServerSettings(model="mini", max_batch_size=4, max_model_len=32, compile_decode=True)
+    server = RolloutServer(settings, model, SimpleNamespace(pad_token_id=0, eos_token_id=None))
+    server.load_adapter(LoadAdapterRequest(lora_name="a1", lora_path=str(tmp_path / "a1")))
+    loaded = threading.Event()
+
+    def load_next():
+        server.load_adapter(LoadAdapterRequest(lora_name="a2", lora_path=str(tmp_path / "a2")))
+        loaded.set()
+
+    # A decode batch holds this lock until its last row finishes, which can outlast the trainer's sync timeout.
+    with server._decode_lock:
+        thread = threading.Thread(target=load_next, daemon=True)
+        thread.start()
+        assert loaded.wait(30)
+    server.unload_adapter("a1")
 
 
 if __name__ == "__main__":
