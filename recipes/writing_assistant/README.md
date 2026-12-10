@@ -124,7 +124,7 @@ The training wrapper appends logs to `<output_dir>/metrics.jsonl`. Open it
 with `wa-bench view --train <output_dir>/metrics.jsonl`. Inkling's recipe
 also saves full rollout text in
 `<output_dir>/completions/completions_<step>/rank<NN>.parquet`.
-These files need no logging service. Leave `report_to: none` for offline
-runs. To send metrics and a sample of completions to W&B, set
-`report_to: [wandb]` in a copy of the YAML. Halo's CLI cannot override this
-list-valued field.
+These files need no logging service. The recipe also sends metrics and a
+sample of completions to W&B (`report_to: wandb`), which needs
+`WANDB_API_KEY`. For offline runs, set `report_to: none` in a copy of the
+YAML. Halo's CLI cannot override this list-valued field.

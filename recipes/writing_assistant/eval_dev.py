@@ -1208,9 +1208,10 @@ async def _run_episode(
 def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssistantEnv, RolloutConfig]:
     contract = load_training_contract(str(args.training_config)) if args.training_config else None
     env_kwargs: dict[str, Any] = dict(contract.env_config.to_env_config()) if contract is not None else {}
-    # Never inherit training live_author / counterpart_* credentials or endpoints into keyless dev eval.
+    # Never inherit the training live author or its counterpart endpoint and key into keyless dev eval;
+    # the --author-* flags below set them as one set.
     for key in list(env_kwargs):
-        if key == "live_author" or key.startswith(("live_author_", "counterpart_")):
+        if key == "live_author" or key.startswith("counterpart_"):
             env_kwargs.pop(key)
     env_kwargs["require_train_split"] = False
 
