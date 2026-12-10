@@ -96,29 +96,84 @@ def _priority_paths(task_payload: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(priority))
 
 
-def build_author_system_prompt(
+def normalize_agenda(raw: Any) -> list[str]:
+    """Normalize an optional agenda (list of strings/dicts, or a single string) into clean goal lines."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    items: list[str] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if text:
+                items.append(text)
+        elif isinstance(entry, Mapping):
+            main = ""
+            for key in ("goal", "step", "objective", "text", "ask", "instruction", "prompt", "title"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    main = val.strip()
+                    break
+            detail = ""
+            for key in ("detail", "note", "notes", "trigger", "condition", "after"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip() and val.strip() != main:
+                    detail = val.strip()
+                    break
+            if main and detail:
+                items.append(f"{main} ({detail})")
+            elif main:
+                items.append(main)
+    return items
+
+
+def counterpart_agenda_for(
+    task_payload: Mapping[str, Any],
+    actor: str,
+    actor_names: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return normalized agenda items for a roleplay counterpart actor."""
+    raw = task_payload.get("counterpart_agenda")
+    if isinstance(raw, Mapping):
+        if actor in raw:
+            return normalize_agenda(raw[actor])
+        display = (actor_names or {}).get(actor)
+        if display and display in raw:
+            return normalize_agenda(raw[display])
+        if "default" in raw:
+            return normalize_agenda(raw["default"])
+        return []
+    return normalize_agenda(raw)
+
+
+def effective_max_followups(base_max_followups: int, agenda: Any, *, cap: int = 8) -> int:
+    """Bump max_followups when an agenda is present so multi-goal loops are not cut off mid-plan."""
+    items = normalize_agenda(agenda)
+    if not items:
+        return base_max_followups
+    return max(base_max_followups, min(cap, len(items) + 2))
+
+
+def _format_starting_files(
     episode: Episode,
     actor: str,
     task_payload: Mapping[str, Any],
     starting_files: Mapping[str, str],
     *,
-    max_world_chars: int = 48_000,
-) -> str:
-    """Build the author's frozen cached prefix: author brief + readable starting workspace files."""
-    brief = author_seat_brief(
-        task_payload,
-        style_key=episode.task_id,
-        end_instruction=(
-            "Use the message tool to reply to the co-writer, or call conversation_end once your request is satisfied."
-        ),
-    )
+    max_world_chars: int,
+    header: str,
+) -> str | None:
+    """Format readable, non-excluded starting workspace files within a character budget."""
     excluded = author_excluded_paths(task_payload)
     priority = _priority_paths(task_payload)
     ordered_paths = [
         *(p for p in priority if p in starting_files),
         *(p for p in sorted(starting_files) if p not in priority),
     ]
-    sections: list[str] = [brief]
     file_chunks: list[str] = []
     used = 0
     truncated = False
@@ -137,11 +192,101 @@ def build_author_system_prompt(
             break
         file_chunks.append(chunk)
         used += len(chunk)
-    if file_chunks:
-        header = "Workspace files (starting state — do not edit files yourself; react to what the co-writer changes):"
-        if truncated:
-            header += " (some files omitted for length)"
-        sections.append(header + "\n\n" + "\n\n".join(file_chunks))
+    if not file_chunks:
+        return None
+    if truncated:
+        header += " (some files omitted for length)"
+    return header + "\n\n" + "\n\n".join(file_chunks)
+
+
+def build_author_system_prompt(
+    episode: Episode,
+    actor: str,
+    task_payload: Mapping[str, Any],
+    starting_files: Mapping[str, str],
+    *,
+    max_world_chars: int = 48_000,
+) -> str:
+    """Build the author's frozen cached prefix: author brief + optional agenda + readable starting files."""
+    brief = author_seat_brief(
+        task_payload,
+        style_key=episode.task_id,
+        end_instruction=(
+            "Use the message tool to reply to the co-writer, or call conversation_end once your request is satisfied."
+        ),
+    )
+    sections: list[str] = [brief]
+    agenda = normalize_agenda(task_payload.get("author_agenda"))
+    if agenda:
+        numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
+        sections.append(
+            "Session plan (work through these in order, one or two points at a time; react to what the co-writer "
+            "actually wrote or edited before moving on, and only call conversation_end once the plan is covered "
+            "or they stall):\n"
+            f"{numbered}"
+        )
+    files_section = _format_starting_files(
+        episode,
+        actor,
+        task_payload,
+        starting_files,
+        max_world_chars=max_world_chars,
+        header="Workspace files (starting state — do not edit files yourself; react to what the co-writer changes):",
+    )
+    if files_section:
+        sections.append(files_section)
+    return "\n\n".join(sections)
+
+
+def build_roleplay_counterpart_prompt(
+    episode: Episode,
+    actor: str,
+    task_payload: Mapping[str, Any],
+    starting_files: Mapping[str, str],
+    *,
+    max_world_chars: int = 32_000,
+) -> str:
+    """Build a live roleplay counterpart's system prompt with strict ACL/secret file isolation."""
+    actor_names = episode.state.get("actor_names") or {}
+    system_prompts = episode.state.get("system_prompts") or {}
+    brief = (system_prompts.get(actor) or "").strip()
+    if not brief:
+        actor_spec = (task_payload.get("actors") or {}).get(actor) or {}
+        base_brief = (actor_spec.get("brief") or "").strip()
+        if base_brief:
+            roster = f"\nPeople here: {', '.join(actor_names.values())}." if actor_names else ""
+            brief = base_brief + roster
+        else:
+            display_name = actor_names.get(actor, actor)
+            brief = f"You are {display_name} in this scene."
+
+    sections: list[str] = [
+        brief,
+        (
+            "Stay strictly in character. React naturally to what the other character actually says without "
+            "stepping out of the scene or speaking as an assistant. Use the message tool to deliver your next "
+            "line, or call conversation_end once the exchange reaches a natural close."
+        ),
+    ]
+    agenda = counterpart_agenda_for(task_payload, actor, actor_names)
+    if agenda:
+        numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
+        sections.append(
+            "What you want out of this conversation (pursue these naturally over the exchange rather than "
+            "all at once; react to evasions or answers before pressing the next point, and only call "
+            "conversation_end once the exchange has played out):\n"
+            f"{numbered}"
+        )
+    files_section = _format_starting_files(
+        episode,
+        actor,
+        task_payload,
+        starting_files,
+        max_world_chars=max_world_chars,
+        header="Reference notes you know (do not edit files yourself; act only on what your character knows):",
+    )
+    if files_section:
+        sections.append(files_section)
     return "\n\n".join(sections)
 
 

@@ -44,6 +44,9 @@ from recipes.writing_assistant.live_author import (
     LiveAuthorSession,
     author_excluded_paths,
     build_author_system_prompt,
+    build_roleplay_counterpart_prompt,
+    counterpart_agenda_for,
+    effective_max_followups,
     make_meld_scorer,
 )
 
@@ -111,11 +114,15 @@ class _Situation:
     pending_compaction: _PendingCompaction | None = None
     repetition: dict[str, int | float] | None = None
     meld: dict[str, Any] | None = None
-    live_author: LiveAuthorSession | None = None
+    live_actors: dict[str, LiveAuthorSession] = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
     situation_id: str = ""
+
+    @property
+    def live_author(self) -> LiveAuthorSession | None:
+        return self.live_actors.get("author")
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -358,6 +365,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         meld_weight: float = 0.0,
         meld_device: str = "cpu",
         live_author: bool = False,
+        live_roleplay_counterparts: bool = False,
         live_author_max_followups: int = 4,
         live_author_meld_best_of: int = 2,
         live_author_temperature: float = 0.55,
@@ -370,14 +378,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             raise ValueError(
                 "Configure counterpart_url and counterpart_model together before setting a counterpart key."
             )
-        if live_author and not (counterpart_url and counterpart_model):
-            raise ValueError("live_author requires counterpart_url and counterpart_model.")
+        if (live_author or live_roleplay_counterparts) and not (counterpart_url and counterpart_model):
+            raise ValueError(
+                "live_author and live_roleplay_counterparts require counterpart_url and counterpart_model."
+            )
         self._counterpart_url = counterpart_url
         self._counterpart_model = counterpart_model
         self._counterpart_api_key_env = counterpart_api_key_env
         self._counterpart_client = (
             _counterpart_client(counterpart_url, counterpart_model, counterpart_api_key_env)
-            if counterpart_url and counterpart_model and not live_author
+            if counterpart_url and counterpart_model and not (live_author or live_roleplay_counterparts)
             else None
         )
         self._live_author_client = None
@@ -409,6 +419,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         self._meld_device = meld_device
         self._meld_semaphore = asyncio.Semaphore(4)
         self._live_author = bool(live_author)
+        self._live_roleplay_counterparts = bool(live_roleplay_counterparts)
         self._live_author_max_followups = live_author_max_followups
         self._live_author_meld_best_of = live_author_meld_best_of
         self._live_author_temperature = float(live_author_temperature)
@@ -528,7 +539,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         return super().rollout_metrics(trajectory) | trajectory.info.get(_OUTCOMES, {})
 
     def _reset_single(self, prompt, context=None):
-        if self._counterpart is not None or self._live_author:
+        if self._counterpart is not None or self._live_author or self._live_roleplay_counterparts:
             raise ValueError("Use reset_async and step_async with a live counterpart.")
         return asyncio.run(self._reset_single_async(prompt, context))
 
@@ -570,38 +581,65 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         # Keep checkpoint grants as well as grants made by setup (including the builder).
         acl = episode.state.get("file_acl", {})
         for path, readers in row["file_acl"].items():
-            acl[path] = list(dict.fromkeys([*acl[path], *readers]))
+            acl[path] = list(dict.fromkeys([*acl.get(path, ()), *readers]))
         episode.state.update(task=asdict(task), file_acl=acl)
         if self._counterpart is None and any(cast not in (SUBJECT, "scripted") for cast in episode.actors.values()):
             raise ValueError(f"{episode.ep_id}: live counterparts need counterpart_url and counterpart_model")
-        live_author_session = None
+        live_actors: dict[str, LiveAuthorSession] = {}
+        excluded = author_excluded_paths(task.payload)
+        meld_scorer = (
+            make_meld_scorer(self._meld_semaphore, self._meld_device) if self._live_author_meld_best_of >= 2 else None
+        )
+        conv = episode.state["converse"]
         if self._live_author and episode.actors.get("author") == "scripted":
             episode.actors["author"] = LIVE_AUTHOR_CAST
-            conv = episode.state["converse"]
-            conv["max_turns"] = max(conv["max_turns"], 2 + 2 * self._live_author_max_followups)
+            max_followups = effective_max_followups(self._live_author_max_followups, task.payload.get("author_agenda"))
+            conv["max_turns"] = max(conv["max_turns"], 2 + 2 * max_followups)
             author_prompt = build_author_system_prompt(episode, "author", task.payload, row["files"])
-            live_author_session = LiveAuthorSession(
+            live_actors["author"] = LiveAuthorSession(
                 client=self._get_live_author_client(),
                 model=self._counterpart_model,
                 actor="author",
                 system_prompt=author_prompt,
-                max_followups=self._live_author_max_followups,
+                max_followups=max_followups,
                 meld_best_of=self._live_author_meld_best_of,
                 temperature=self._live_author_temperature,
                 retry_temperature=self._live_author_retry_temperature,
-                meld_scorer=(
-                    make_meld_scorer(self._meld_semaphore, self._meld_device)
-                    if self._live_author_meld_best_of >= 2
-                    else None
-                ),
-                excluded_paths=author_excluded_paths(task.payload),
+                meld_scorer=meld_scorer,
+                excluded_paths=excluded,
             )
+        if self._live_roleplay_counterparts and task.kind == "roleplay":
+            actor_names = episode.state.get("actor_names") or {}
+            rp_max_followups = 0
+            for rp_actor, cast in list(episode.actors.items()):
+                if cast != "scripted" or rp_actor in live_actors:
+                    continue
+                episode.actors[rp_actor] = LIVE_AUTHOR_CAST
+                rp_agenda = counterpart_agenda_for(task.payload, rp_actor, actor_names)
+                actor_followups = effective_max_followups(self._live_author_max_followups, rp_agenda)
+                rp_max_followups = max(rp_max_followups, actor_followups)
+                rp_prompt = build_roleplay_counterpart_prompt(episode, rp_actor, task.payload, row["files"])
+                live_actors[rp_actor] = LiveAuthorSession(
+                    client=self._get_live_author_client(),
+                    model=self._counterpart_model,
+                    actor=rp_actor,
+                    system_prompt=rp_prompt,
+                    max_followups=actor_followups,
+                    meld_best_of=self._live_author_meld_best_of,
+                    temperature=self._live_author_temperature,
+                    retry_temperature=self._live_author_retry_temperature,
+                    meld_scorer=meld_scorer,
+                    excluded_paths=excluded,
+                )
+            if rp_max_followups:
+                n_actors = max(2, len(episode.actors))
+                conv["max_turns"] = max(conv["max_turns"], 1 + n_actors * (rp_max_followups + 1))
         state = _Situation(
             episode,
             row["files"],
             acl.copy(),
             _active_judges(task, episode),
-            live_author=live_author_session,
+            live_actors=live_actors,
             situation_id=str(context["situation_id"]),
         )
         _append_episode_log(
@@ -613,8 +651,8 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             }
         )
         delivery = await self._advance(state, "")
-        if live_author_session is not None:
-            live_author_session.sync_event_cursor(episode)
+        for session in state.live_actors.values():
+            session.sync_event_cursor(episode)
         if delivery is None:
             raise ValueError(f"{episode.ep_id}: the opening reaches no subject actor")
         slices: dict[str, str] = {"kind": task.kind}
@@ -753,10 +791,10 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 state.schemas = state.tools.schemas()
                 state.current_event = len(episode.events)
                 return _Delivery(role="user", content=text, actor=actor, brief=episode.state["system_prompts"][actor])
-            if episode.actors[actor] == LIVE_AUTHOR_CAST and state.live_author is not None:
+            if episode.actors[actor] == LIVE_AUTHOR_CAST and actor in state.live_actors:
                 t0 = time.monotonic()
                 try:
-                    reply = await state.live_author.reply(episode, text)
+                    reply = await state.live_actors[actor].reply(episode, text)
                 except Exception as exc:
                     episode.fail(f"{actor}: {exc}")
                     return None
@@ -880,10 +918,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 meld_penalty = self._meld_weight * min(1.0, max(0.0, meld_score) / 4.0)
         author_metrics = (
             {
-                "episode/live_author_turns": float(state.live_author.turns_sent),
-                "episode/live_author_meld_rejections": float(state.live_author.meld_rejections),
+                "episode/live_author_turns": float(sum(s.turns_sent for s in state.live_actors.values())),
+                "episode/live_author_meld_rejections": float(
+                    sum(s.meld_rejections for s in state.live_actors.values())
+                ),
             }
-            if state.live_author is not None
+            if state.live_actors
             else {}
         )
         live_author_empty_ends = sum(

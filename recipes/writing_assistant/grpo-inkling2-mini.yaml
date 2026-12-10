@@ -45,6 +45,7 @@ environment_kwargs:
   counterpart_model: zai-org/GLM-5.3-Flash
   counterpart_api_key_env: NEBIUS_API_KEY
   live_author: true
+  live_roleplay_counterparts: false
   live_author_max_followups: 4
   live_author_meld_best_of: 2
 
