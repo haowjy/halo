@@ -60,6 +60,7 @@ logger = logging.getLogger(__name__)
 _DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 _INSTANCE_ID = str(uuid4())
 _BATCH_SUMMARY_STEPS = 256
+_BATCHED_MM_MAX_TOKENS = 16
 _PEFT_PREFIX = "base_model.model."
 _INKLING_MESSAGE = "<|message_model|>"
 _INKLING_END = "<|end_message|>"
@@ -90,12 +91,16 @@ class ServerSettings:
     reasoning_parser: Literal["inkling", "none"] = "inkling"
     pad_token: str | None = None
     use_grouped_gemm: bool = True
+    experts_implementation: Literal["auto", "batched_mm"] = "auto"
     max_batch_size: int = 8
+    max_refill_per_step: int = 4
     batch_wait_ms: float = 25.0
 
     def __post_init__(self) -> None:
         if self.max_batch_size < 1:
             raise ValueError("--max-batch-size must be at least 1")
+        if self.max_refill_per_step < 1:
+            raise ValueError("--max-refill-per-step must be at least 1")
         if not 0 <= self.batch_wait_ms / 1000 <= TIMEOUT_MAX:
             raise ValueError("--batch-wait-ms must be nonnegative and fit a thread timeout")
 
@@ -115,6 +120,10 @@ class AdapterRequest(BaseModel):
 
 class LoadAdapterRequest(AdapterRequest):
     lora_path: str = Field(min_length=1)
+
+
+class SleepRequest(BaseModel):
+    level: Literal[1] = 1
 
 
 class SamplingRequest(BaseModel):
@@ -189,19 +198,59 @@ class RolloutSampler:
         if request.seed is not None and request.temperature:
             self._generator = torch.Generator(device=device).manual_seed(request.seed)
 
-    def sample(self, input_ids: torch.Tensor | None, scores: torch.Tensor) -> torch.Tensor:
-        scaled = scores.float() / self._temperature
-        logits = self._filters(input_ids, scaled)
-        if self._samples:
-            token = torch.multinomial(logits.softmax(dim=-1), 1, generator=self._generator)
+    @staticmethod
+    def sample(scores: torch.Tensor, states: list[_DecodeState | None], pad: torch.Tensor) -> torch.Tensor:
+        """Sample a batch without changing the draw order or scoring the filtered distribution."""
+        active = [(i, state) for i, state in enumerate(states) if state is not None]
+        scaled = scores.float()
+        if any(state.sampler._temperature != 1 for _, state in active):
+            scales = {i: state.sampler._temperature for i, state in active if state.sampler._temperature != 1}
+            scaled = torch.cat(
+                [scaled[i : i + 1] / scales[i] if i in scales else scaled[i : i + 1] for i in range(len(states))]
+            )
+
+        logits = scaled
+        if any(state.sampler._filters for _, state in active):
+            filtered = {
+                i: state.sampler._filters(
+                    state.history[:, : state.length] if state.history is not None else None, scaled[i : i + 1]
+                )
+                for i, state in active
+                if state.sampler._filters
+            }
+            logits = torch.cat([filtered[i] if i in filtered else scaled[i : i + 1] for i in range(len(states))])
+
+        def rows(values: torch.Tensor, indices: list[int]) -> torch.Tensor:
+            return values if len(indices) == len(states) else torch.cat([values[i : i + 1] for i in indices])
+
+        sampled = [(i, state.sampler) for i, state in active if state.sampler._samples]
+        greedy = [i for i, state in active if not state.sampler._samples]
+        if len(greedy) == len(states):
+            tokens = logits.argmax(dim=-1, keepdim=True)
         else:
-            token = logits.argmax(dim=-1, keepdim=True)
-        if self._top_logprobs is not None:
-            logprobs = scaled.log_softmax(dim=-1)
-            self._selected.append(logprobs.gather(-1, token)[0])
-            if self._top_logprobs:
-                self._candidates.append(logprobs[0].topk(min(self._top_logprobs, scaled.size(-1))))
-        return token
+            picked = [pad] * len(states)
+            if sampled:
+                probabilities = rows(logits, [i for i, _ in sampled]).softmax(dim=-1).split(1)
+                # A batched multinomial cannot take one generator per row, and changing
+                # the shape of a draw changes the RNG stream even for unseeded requests.
+                for (i, sampler), probability in zip(sampled, probabilities, strict=True):
+                    picked[i] = torch.multinomial(probability, 1, generator=sampler._generator)
+            if greedy:
+                greedy_tokens = rows(logits, greedy).argmax(dim=-1, keepdim=True)
+                for i, token in zip(greedy, greedy_tokens.split(1), strict=True):
+                    picked[i] = token
+            tokens = torch.cat(picked)
+
+        scored = [(i, state.sampler) for i, state in active if state.sampler._top_logprobs is not None]
+        if scored:
+            indices = [i for i, _ in scored]
+            logprobs = rows(scaled, indices).log_softmax(dim=-1)
+            selected = logprobs.gather(-1, rows(tokens, indices))
+            for (_, sampler), logprob, chosen in zip(scored, logprobs, selected, strict=True):
+                sampler._selected.append(chosen)
+                if sampler._top_logprobs:
+                    sampler._candidates.append(logprob.topk(min(sampler._top_logprobs, scaled.size(-1))))
+        return tokens
 
     def finish(self, tokens: list[int], finish_reason: str) -> Generation:
         logprobs = torch.cat(self._selected).tolist() if self._selected else []
@@ -237,7 +286,7 @@ class _DecodeBatch:
     def __init__(self, states: list[_DecodeState], device: torch.device, pad: int):
         self.states: list[_DecodeState | None] = list(states)
         self.end = max(state.length for state in states)
-        self.mask = self._build_mask(device)
+        self.mask = self._build_mask(states, self.end, device)
         self.input_ids = torch.tensor(
             [[pad] * (self.end - state.length) + state.row.prompt for state in states], device=device
         )
@@ -267,16 +316,7 @@ class _DecodeBatch:
                 logger.warning("Using a static rollout batch: unsupported %s layout.", type(outputs.cache).__name__)
         self.cache = outputs.cache
 
-        scores = outputs.logits[:, -1]
-        tokens = [
-            state.sampler.sample(
-                state.history[:, : state.length] if state.history is not None else None, scores[i : i + 1]
-            )
-            if state is not None
-            else self.pad
-            for i, state in enumerate(self.states)
-        ]
-        self.input_ids = torch.cat(tokens)
+        self.input_ids = RolloutSampler.sample(outputs.logits[:, -1], self.states, self.pad)
         keep = []
         survivors = []
         completed = generated = 0
@@ -292,7 +332,7 @@ class _DecodeBatch:
                 completed += 1
             else:
                 if state.history is not None:
-                    state.history[:, state.length - 1 : state.length] = tokens[i]
+                    state.history[:, state.length - 1 : state.length] = self.input_ids[i : i + 1]
                 keep.append(i)
                 survivors.append(state)
 
@@ -308,23 +348,30 @@ class _DecodeBatch:
             select_rows(self.cache, indices, self.end - 1)
             self.input_ids = self.input_ids.index_select(0, indices)
             self.position_ids = self.position_ids.index_select(0, indices)
-            self.mask = self._build_mask(self.input_ids.device)
+            self.mask = self._build_mask(survivors, self.end, self.input_ids.device)
         return completed, generated
 
     def merge(self, incoming: _DecodeBatch) -> None:
         new_end = max(self.end, incoming.end)
+        states = self.states + incoming.states
+        input_ids = torch.cat((self.input_ids, incoming.input_ids))
+        position_ids = torch.cat((self.position_ids, incoming.position_ids))
+        mask = self._build_mask(states, new_end, input_ids.device)
         merge_rows(self.cache, incoming.cache, new_end - 1)
-        self.end = new_end
-        self.states.extend(incoming.states)
-        self.input_ids = torch.cat((self.input_ids, incoming.input_ids))
-        self.position_ids = torch.cat((self.position_ids, incoming.position_ids))
-        self.mask = self._build_mask(self.input_ids.device)
+        self.end, self.states, self.input_ids, self.position_ids, self.mask = (
+            new_end,
+            states,
+            input_ids,
+            position_ids,
+            mask,
+        )
 
-    def _build_mask(self, device: torch.device) -> torch.Tensor:
-        states = [state for state in self.states if state is not None]
-        remaining = max(state.remaining for state in states)
-        left_pads = torch.tensor([self.end - state.length for state in states], device=device)
-        return (torch.arange(self.end + remaining, device=device) >= left_pads[:, None]).long()
+    @staticmethod
+    def _build_mask(states: list[_DecodeState | None], end: int, device: torch.device) -> torch.Tensor:
+        active = [state for state in states if state is not None]
+        remaining = max(state.remaining for state in active)
+        left_pads = torch.tensor([end - state.length for state in active], device=device)
+        return (torch.arange(end + remaining, device=device) >= left_pads[:, None]).long()
 
 
 @dataclass(slots=True)
@@ -476,6 +523,9 @@ class RolloutServer:
         self.tokenizer = tokenizer
         self.served_name = settings.served_model_name or settings.model
         self._lock = Lock()
+        self._power_lock = Lock()
+        self._power_state: Literal["awake", "paused", "asleep"] = "awake"
+        self._home_device = model.device
         self._tokenizer_lock = Lock()
         self._batch_ready = Condition()
         self._pending: defaultdict[str, deque[tuple[DecodeRow, float]]] = defaultdict(deque)
@@ -513,6 +563,38 @@ class RolloutServer:
             "reasoning_parser": settings.reasoning_parser,
             "instance_id": _INSTANCE_ID,
         }
+
+    def sleep(self) -> None:
+        """Refuse new generations, drain admitted work, then offload the model and its adapters."""
+        with self._power_lock:
+            with self._batch_ready:
+                if self._power_state == "asleep":
+                    return
+                self._power_state = "paused"
+                self._batch_ready.notify_all()
+                # Never hold the model lock while a worker still needs to forward.
+                self._batch_ready.wait_for(lambda: not self._batch_running and not self._in_use)
+            with self._lock:
+                model = self.base if self._peft is None else self._peft
+                model.to("cpu")
+                if self._home_device.type == "cuda":
+                    with torch.cuda.device(self._home_device):
+                        torch.cuda.empty_cache()
+                with self._batch_ready:
+                    self._power_state = "asleep"
+
+    def wake(self) -> None:
+        """Restore the model and adapters to their serving device before reopening admission."""
+        with self._power_lock, self._lock:
+            with self._batch_ready:
+                if self._power_state == "awake":
+                    return
+                # On a failed move, sleep must offload any weights that reached CUDA.
+                self._power_state = "paused"
+            model = self.base if self._peft is None else self._peft
+            model.to(self._home_device)
+            with self._batch_ready:
+                self._power_state = "awake"
 
     def load_adapter(self, request: LoadAdapterRequest) -> None:
         name, path = request.lora_name, Path(request.lora_path)
@@ -702,22 +784,35 @@ class RolloutServer:
         return name
 
     @contextmanager
-    def _using_model(self, name: str) -> Iterator[PreTrainedModel | PeftModel]:
+    def _using_model(self, name: str, *, batched_mm: bool = False) -> Iterator[PreTrainedModel | PeftModel]:
         # Match the forward-only graph compiled during attention warm-up.
         with self._lock, torch.no_grad():
             self._require_model_name(name)
-            if self._peft is None:
-                yield self.base
-            elif name == self.served_name:
-                with self._peft.disable_adapter():
+            if batched_mm:
+                text = self.base.config.get_text_config(decoder=True)
+                prefill_impl = text._experts_implementation
+                text._experts_implementation = "batched_mm"
+            try:
+                if self._peft is None:
+                    yield self.base
+                elif name == self.served_name:
+                    with self._peft.disable_adapter():
+                        yield self._peft
+                else:
+                    self._peft.set_adapter(name)
                     yield self._peft
-            else:
-                self._peft.set_adapter(name)
-                yield self._peft
+            finally:
+                if batched_mm:
+                    text._experts_implementation = prefill_impl
+
+    def _require_awake(self) -> None:
+        if self._power_state != "awake":
+            raise HTTPException(503, "Rollout server is sleeping; call POST /wake before retrying.")
 
     @contextmanager
     def _pin_model(self, name: str) -> Iterator[None]:
         with self._batch_ready:
+            self._require_awake()
             if name in self._retiring:
                 raise HTTPException(404, f"Unknown model {name!r}.")
             self._in_use[name] += 1
@@ -739,6 +834,7 @@ class RolloutServer:
     def _generate_chat(self, name: str, row: DecodeRow) -> Generation:
         enqueued_at = time.monotonic()
         with self._batch_ready:
+            self._require_awake()
             if name in self._retiring:
                 raise HTTPException(404, f"Unknown model {name!r}.")
             if not self._batch_running:
@@ -783,6 +879,7 @@ class RolloutServer:
                     if not self._pending:
                         # Retire the worker atomically with observing an empty queue.
                         self._batch_running = False
+                        self._batch_ready.notify_all()
                         return
                     target = next(iter(self._pending))
                     queue = self._pending[target]
@@ -844,7 +941,12 @@ class RolloutServer:
 
         def advance(batch: _DecodeBatch) -> None:
             prefill = batch.cache is None
-            with self._using_model(name) as model:
+            batched_mm = (
+                self.settings.experts_implementation == "batched_mm"
+                and not prefill
+                and batch.input_ids.numel() <= _BATCHED_MM_MAX_TOKENS
+            )
+            with self._using_model(name, batched_mm=batched_mm) as model:
                 finished, generated = batch.advance(model, logits_kwargs, allow_resize=allow_resize)
             if telemetry is not None:
                 telemetry.rows_served += finished
@@ -882,21 +984,25 @@ class RolloutServer:
 
         batch = prefill(rows)
         while batch is not None:
+            free_slots = self.settings.max_batch_size - len(batch.states)
             if (
                 refill is not None
                 and batch.resizable
-                and len(batch.states) < self.settings.max_batch_size
-                and (waiting := refill(1))
+                and free_slots > 0
+                and (waiting := refill(min(self.settings.max_refill_per_step, free_slots)))
             ):
                 try:
                     incoming = prefill(waiting)
                     if incoming is not None:
                         batch.merge(incoming)
-                        del incoming
                 except Exception as exc:
+                    logger.warning("Refill of %d rows failed; keeping the live batch.", len(waiting), exc_info=True)
+                    # A future holding the original traceback would keep the failed CUDA allocations alive.
                     for row in waiting:
                         if not row.result.done():
-                            row.result.set_exception(exc)
+                            row.result.set_exception(exc.with_traceback(None))
+                finally:
+                    incoming = None
             advance(batch)
             if telemetry is not None and telemetry.prefill_steps + telemetry.decode_steps >= _BATCH_SUMMARY_STEPS:
                 telemetry.log()
@@ -983,6 +1089,16 @@ def build_app(server: RolloutServer) -> FastAPI:
     app.post("/v1/chat/completions")(server.chat)
     app.post("/v1/completions")(server.complete)
 
+    @app.post("/sleep")
+    def sleep(request: SleepRequest | None = None) -> dict[str, str]:
+        server.sleep()
+        return {"status": "ok"}
+
+    @app.post("/wake")
+    def wake() -> dict[str, str]:
+        server.wake()
+        return {"status": "ok"}
+
     @app.post("/tokenize")
     def tokenize(request: TokenizeRequest) -> dict[str, list[int]]:
         return {"tokens": server.tokenize(request.prompt)}
@@ -1006,6 +1122,10 @@ def build_app(server: RolloutServer) -> FastAPI:
 
 def load_server(settings: ServerSettings) -> RolloutServer:
     config = AutoConfig.from_pretrained(settings.model)
+    if settings.experts_implementation == "batched_mm" and not isinstance(
+        config.get_text_config(decoder=True), Inkling2LoopTextConfig
+    ):
+        raise ValueError("--experts-implementation batched_mm requires Inkling-2-Mini.")
     apply_inkling2_patches()
     loader = (
         AutoModelForImageTextToText
@@ -1033,7 +1153,10 @@ def load_server(settings: ServerSettings) -> RolloutServer:
         attn_implementation=attn_implementation,
     )
     wrapped = False
-    if settings.use_grouped_gemm and device.type == "cuda" and (block_count := len(ep_claimed_blocks(model))):
+    if settings.experts_implementation == "batched_mm":
+        # Transformers 5.26 has the kernel but no shape-based "auto" dispatcher.
+        model.get_correct_experts_implementation("batched_mm")
+    elif settings.use_grouped_gemm and device.type == "cuda" and (block_count := len(ep_claimed_blocks(model))):
         with torch.cuda.device(device):
             if supports_grouped_mm():
                 model = apply_ep_layers(
@@ -1101,7 +1224,15 @@ def main() -> None:
         default=defaults.use_grouped_gemm,
         help="Keep the original MoE blocks on SM90+ CUDA devices.",
     )
+    parser.add_argument(
+        "--experts-implementation",
+        choices=("auto", "batched_mm"),
+        default=defaults.experts_implementation,
+        help="auto keeps the default MoE backend; batched_mm uses native Inkling-2-Mini MoE with batched_mm "
+        f"for cached decode of up to {_BATCHED_MM_MAX_TOKENS} tokens per forward.",
+    )
     parser.add_argument("--max-batch-size", type=int, default=defaults.max_batch_size)
+    parser.add_argument("--max-refill-per-step", type=int, default=defaults.max_refill_per_step)
     parser.add_argument("--batch-wait-ms", type=float, default=defaults.batch_wait_ms)
     args = vars(parser.parse_args())
     host, port = args.pop("host"), args.pop("port")
