@@ -849,8 +849,8 @@ def test_order_jsonl_longest_first(tmp_path):
     assert ordered == ["long", "fallback_medium", "short"]
 
 
-@pytest.mark.parametrize("disable_thinking", [True, False])
-def test_live_author_defaults_max_tokens_and_disable_thinking(monkeypatch, disable_thinking):
+@pytest.mark.parametrize("reasoning_effort", ["low", None])
+def test_live_author_defaults_max_tokens_and_reasoning_effort(monkeypatch, reasoning_effort):
     captured: list[dict] = []
 
     async def fake_chat(client, **kwargs):
@@ -871,16 +871,16 @@ def test_live_author_defaults_max_tokens_and_disable_thinking(monkeypatch, disab
         actor="author",
         system_prompt="You are the author.",
         meld_best_of=1,
-        disable_thinking=disable_thinking,
+        reasoning_effort=reasoning_effort,
     )
     reply = asyncio.run(session.reply(episode, "Here is the draft."))
     assert reply == "Tighten the opening."
     assert len(captured) == 1
     assert captured[0]["max_tokens"] == 4096
-    if disable_thinking:
-        assert captured[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    if reasoning_effort:
+        assert captured[0]["reasoning_effort"] == reasoning_effort
     else:
-        assert "extra_body" not in captured[0]
+        assert "reasoning_effort" not in captured[0]
 
 
 def test_run_hf_job_effective_config_and_model_resolution(tmp_path, monkeypatch):
