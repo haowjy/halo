@@ -522,6 +522,8 @@ def run_job(args: argparse.Namespace) -> int:
         str(args.max_batch_size),
         "--batch-wait-ms",
         str(args.batch_wait_ms),
+        "--experts-implementation",
+        str(args.experts_implementation),
     ]
     if pad_token:
         server_cmd.extend(["--pad-token", str(pad_token)])
@@ -646,6 +648,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for the rollout server (default: 1).")
     parser.add_argument("--max-batch-size", type=int, default=32)
     parser.add_argument("--batch-wait-ms", type=float, default=75.0)
+    parser.add_argument(
+        "--experts-implementation",
+        default="batched_mm",
+        choices=("auto", "batched_mm"),
+        help="Rollout server MoE backend for small cached decode batches (default: batched_mm).",
+    )
     parser.add_argument("--nccl-timeout-minutes", type=int, default=105)
     parser.add_argument("--health-timeout-s", type=float, default=DEFAULT_HEALTH_TIMEOUT_S)
     parser.add_argument("--telemetry-interval-s", type=float, default=DEFAULT_TELEMETRY_INTERVAL_S)
