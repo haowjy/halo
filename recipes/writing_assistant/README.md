@@ -36,28 +36,12 @@ python -m recipes.writing_assistant.eval --env_type writing_assistant \
 
 Export a `train` world to `/tmp/writing-assistant-train.jsonl` or point the
 recipe at your train export. The training wrapper rejects every non-train row,
-including Alder Quay. The default config trains Gemma 4 26B A4B attention
-adapters. To try another Gemma 4 checkpoint, override `model_name_or_path`.
-Serve the same checkpoint on the rollout GPUs with the pinned Halo
-vLLM image, `--enable-auto-tool-choice --tool-call-parser gemma4
---reasoning-parser gemma4 --return-tokens-as-token-ids`, NCCL weight transfer,
-and the template in `grpo-gemma4.yaml`. For the pinned SGLang image, set
-`rollout_backend: sglang` and use its Gemma 4 tools and reasoning parsers.
-The engine must return sampled prompt IDs: actor histories and tool lists
-differ within the same episode.
-
-```bash
-torchrun --nproc_per_node=4 --module recipes.writing_assistant.train \
-  recipes/writing_assistant/grpo-gemma4.yaml
-```
+including Alder Quay. The engine must return sampled prompt IDs: actor histories
+and tool lists differ within the same episode.
 
 The environment pays for clean completion with the requested artifact. It
 charges text repetition, repeated tool errors, and no-op writes. Six
-consecutive stalled turns end the episode by default. In the Gemma recipe,
-uncomment the `judge` term to score all three writing criteria in one request
-on each eligible episode and log each under `judge/writing/<criterion>`.
-The request contains the transcript, reasoning, character briefs, file
-changes, starting files and visibility boundaries; use a trusted endpoint.
+consecutive stalled turns end the episode by default.
 
 Scripted counterparts come from the situation and need no model during reset.
 A train export refuses a situation whose first delivery would call a live
@@ -86,26 +70,38 @@ Rank-32 LoRA trains the text tower's 96 q/k/v/o projections. The attention gate,
 experts, routers, loop controllers, and vision tower stay frozen. At EP1 the
 loader decodes the release's quantized experts to BF16; budget memory for
 the decoded weights. The recipe caps sampled output at 4,096 tokens per turn
-and 24,576 per episode. The rollout timeouts allow 1,800 seconds per request
-and 5,400 seconds per episode at about 4.9 output tokens per second per
-stream. Set `DIST_NCCL_TIMEOUT_MINUTES=105` when launching the trainer to
-leave 15 minutes between the episode deadline and the collective watchdog.
+and 24,576 per episode, and truncates individual tool observations at 24,000
+characters (`max_observation_chars: 24000`). The rollout timeouts allow 3,600
+seconds per request and 5,400 seconds per episode at about 4.9 output tokens
+per second per stream. Set `DIST_NCCL_TIMEOUT_MINUTES=105` when launching the
+trainer to leave 15 minutes between the episode deadline and the collective
+watchdog.
 
 One trainer rank collects two groups of four episodes per step and
 prefetches one round. A single tied group can be dropped without emptying
-the step. When an actor's history exceeds an estimated 12,288 input tokens,
-the environment summarizes older turns (via policy-written compaction, falling
-back to deterministic beats if a compaction request would exceed the 16,384-token
-window or the episode's final turn) and keeps up to 4,096 recent
-tokens without splitting tool calls from their replies. The EP1 H200 trainer drops turn rows whose prompt and completion total over
-16,384 tokens and leaves `packed_microbatch_tokens` unset so each micro-batch
-forwards a single turn row (strictly ≤ 16,384 tokens); packing would relax past
-the budget into ~24k-token bins when eight multi-turn episodes exceed eight bins,
-while unpacked backward passes are hidden behind rollout prefetch. This
-configuration has not run end to end on a GPU.
+the step. When an actor's history exceeds an estimated 10,240 input tokens
+(`16,384 - 6,144`), the environment summarizes older turns (via policy-written
+compaction, falling back to deterministic beats if a compaction request would
+exceed the 16,384-token window or the episode's final turn) and keeps up to
+8,192 recent tokens without splitting tool calls from their replies or
+compacting away the newest turn. The EP1 H200 trainer drops turn rows whose
+prompt and completion total over 16,384 tokens and leaves
+`packed_microbatch_tokens` unset so each micro-batch forwards a single turn
+row (strictly ≤ 16,384 tokens); packing would relax past the budget into
+~24k-token bins when eight multi-turn episodes exceed eight bins, while
+unpacked backward passes are hidden behind rollout prefetch.
 
-Only the environment reward is active by default. Set a trusted judge endpoint
-before enabling `canon`, `delivery`, or `request_met`. The first two audit
+Active rewards and external dependencies in `grpo-inkling2-mini.yaml`:
+- **Environment reward + CPU MELD shaping** (`meld_weight: 0.08`): downloads
+  `odeveloper/meld` from Hugging Face on first use (no API key required).
+- **Nebius live author** (`live_author: true`, `zai-org/GLM-5.3-Flash`):
+  requires `NEBIUS_API_KEY`.
+- **White Circle `conduct` term** (`weight: 0.0`): logged without charging the
+  reward, but still probed at launch and called per episode; requires
+  `WHITECIRCLE_API_KEY`.
+
+The commented-out `canon`, `delivery`, and `request_met` judge terms stay off
+until a trusted judge endpoint is configured. The first two audit
 the catalog checks they configure: `rubrics_add` and `rubrics_drop` change
 which can fire, and some checks also need starting evidence.
 `addressed_to_grader` cannot be dropped. When no canon check is on for an

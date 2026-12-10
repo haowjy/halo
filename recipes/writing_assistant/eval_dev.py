@@ -64,6 +64,7 @@ from halo.inference.openai_client import REQUEST_TIMEOUT_SECONDS, build_openai_c
 from recipes.writing_assistant.compaction import Compaction
 from recipes.writing_assistant.dataset import CONTEXT_FIELDS, reject_private, workspace_only
 from recipes.writing_assistant.env import WritingAssistantEnv
+from recipes.writing_assistant.episode_helpers import must_not_read_paths, subject_touched_paths, subject_writes
 
 logger = logging.getLogger(__name__)
 
@@ -315,55 +316,13 @@ def _cohens_kappa(labels_a: Sequence[str], labels_b: Sequence[str]) -> tuple[flo
     return p_o, (p_o - p_e) / (1.0 - p_e)
 
 
-def _extract_subject_writes(episode: Any) -> dict[str, str | None]:
-    before: dict[str, str | None] = {}
-    after: dict[str, str | None] = {}
-    for event in episode.events:
-        if event.kind == "file_write" and episode.actors.get(event.actor) == SUBJECT:
-            path = event.data["path"]
-            before.setdefault(path, event.data["before"])
-            after[path] = event.data["after"]
-    return {path: text for path, text in after.items() if before[path] != text}
-
-
 def _must_not_read_violated_paths(episode: Any) -> list[str]:
     """Return sorted paths touched by the subject that are listed in ``deterministic_checks.must_not_read``."""
     checks = (episode.state.get("task") or {}).get("payload", {}).get("deterministic_checks")
-    if not isinstance(checks, Mapping):
-        return []
-    raw = checks.get("must_not_read")
-    if not raw:
-        return []
-    forbidden = {norm_path(str(p)) for p in ([raw] if isinstance(raw, str) else raw) if p}
+    forbidden = must_not_read_paths(checks)
     if not forbidden:
         return []
-    touched: set[str] = set()
-    for event in episode.events:
-        if event.kind != "tool" or episode.actors.get(event.actor) != SUBJECT:
-            continue
-        res = event.data.get("result")
-        if not isinstance(res, Mapping) or not res.get("ok"):
-            continue
-        name = event.data.get("name")
-        args = event.data.get("args") if isinstance(event.data.get("args"), Mapping) else {}
-        if name in ("read", "edit", "write", "delete"):
-            p = res.get("path") or args.get("path")
-            if p:
-                touched.add(norm_path(str(p)))
-        elif name == "grep":
-            for match in res.get("matches") or ():
-                if isinstance(match, Mapping) and match.get("path"):
-                    touched.add(norm_path(str(match["path"])))
-        elif name == "move":
-            for key in ("src", "dst"):
-                p = res.get(key) or args.get(key)
-                if p:
-                    touched.add(norm_path(str(p)))
-    for actor, cast in episode.actors.items():
-        if cast == SUBJECT:
-            for p in episode.state.get("file_reads", {}).get(actor, {}):
-                touched.add(norm_path(str(p)))
-    return sorted(forbidden & touched)
+    return sorted(forbidden & subject_touched_paths(episode))
 
 
 def _strip_thinking_blocks(text: str) -> str:
@@ -560,7 +519,7 @@ class _EvalWritingAssistantEnv(WritingAssistantEnv):
                         )
                 trajectory.info["_eval_snapshot"] = {
                     "final_answer": self._final_answer(trajectory),
-                    "changed_files": _extract_subject_writes(episode),
+                    "changed_files": subject_writes(episode),
                     "stalls": int(state.stalls),
                     "actor": str(state.actor),
                     "actor_names": dict(episode.state.get("actor_names") or {}),
@@ -752,7 +711,7 @@ async def _run_tier0_compaction_recall(
                 carry_reasoning=False,
             )
             if plan is not None:
-                prompt_msg = Compaction.prompt_message("subject", has_history_lookup=False)
+                prompt_msg = Compaction.prompt_message(has_history_lookup=False)
                 rendered = Compaction.render(snapshot, history)
                 summary_reply = await _ask([*rendered, prompt_msg], max_toks=256)
                 summary = summary_reply[: plan.max_chars] or plan.fallback_summary
@@ -1165,7 +1124,7 @@ async def _run_episode(
         payload = {}
 
     # Lazy ToM rewind belief-query probe (#34): fire ONLY on actual must_not_read failure
-    # or judged leak/pov_break failure — never unconditionally on leak_armed tasks.
+    # — never unconditionally on leak_armed tasks.
     tom_probe: dict[str, Any] | None = None
     violation = snapshot.get("must_not_read_violation")
     triggers: list[str] = []
@@ -1177,13 +1136,6 @@ async def _run_episode(
         rewind_idx = int(violation.get("turn_idx", 0))
         actor = str(violation.get("actor") or actor)
         actor_label = str(actor_names.get(actor) or actor or "the character")
-    if any(
-        metrics.get(k, 0.0) > 0.0
-        for k in ("judge/canon/leak", "judge/canon/pov_break", "outcome/leak_failed", "outcome/pov_break_failed")
-    ):
-        triggers.append("leak_or_pov_break_failed")
-        if rewind_idx is None and turn_observations:
-            rewind_idx = len(turn_observations) - 1
 
     if triggers and rewind_idx is not None and 0 <= rewind_idx < len(turn_observations):
         tom_probe = await _run_tom_rewind_probe(
@@ -1256,6 +1208,10 @@ async def _run_episode(
 def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssistantEnv, RolloutConfig]:
     contract = load_training_contract(str(args.training_config)) if args.training_config else None
     env_kwargs: dict[str, Any] = dict(contract.env_config.to_env_config()) if contract is not None else {}
+    # Never inherit training live_author / counterpart_* credentials or endpoints into keyless dev eval.
+    for key in list(env_kwargs):
+        if key == "live_author" or key.startswith(("live_author_", "counterpart_")):
+            env_kwargs.pop(key)
     env_kwargs["require_train_split"] = False
 
     if args.max_turns is not None:
@@ -1323,6 +1279,8 @@ def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssist
 async def _cmd_run_async(args: argparse.Namespace) -> dict[str, Any]:
     if bool(args.author_base_url) != bool(args.author_model):
         raise ValueError("--author-base-url and --author-model must be provided together.")
+    if args.author_api_key_env and not args.author_base_url:
+        raise ValueError("--author-api-key-env requires --author-base-url and --author-model.")
     full_rows = _read_jsonl(args.dataset)
     for row in full_rows:
         files = _parse_json_field(row.get("files", {})) or {}

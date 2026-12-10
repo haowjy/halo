@@ -17,6 +17,7 @@ lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v
 environment_type: writing_assistant
 max_turns: 64
 environment_kwargs:
+  max_observation_chars: 24000
   max_length_cutoff_recoveries: 2
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
   reasoning_effort: random  # Native env-GRPO effort steer; draws low (0.2) / medium (0.7) / high (0.9) once per GRPO group

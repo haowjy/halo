@@ -9,12 +9,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from writing_assistant.episode import CallRecord, Episode
-from writing_assistant.episode.model import norm_path
 from writing_assistant.makers.prompt_rewrite import author_seat_brief, meld_rejection_message
 from writing_assistant.suites import SUBJECT
 
 from halo.inference.openai_client import chat_completion
 from halo.inference.response import get_finish_reason, get_reasoning_text
+from recipes.writing_assistant.episode_helpers import must_not_read_paths, norm_path_safe
 
 logger = logging.getLogger(__name__)
 
@@ -64,26 +64,12 @@ _AUTHOR_TOOL_NAMES: list[str] = [tool["function"]["name"] for tool in _AUTHOR_TO
 MeldScorer = Callable[[str], Awaitable[Mapping[str, Any]]]
 
 
-def _norm_safe(path: Any) -> str:
-    try:
-        return norm_path(str(path))
-    except ValueError:
-        return str(path)
-
-
 def author_excluded_paths(task_payload: Mapping[str, Any]) -> frozenset[str]:
     """Return normalized paths that must be kept out of the live author's prompt and updates."""
-    excluded: set[str] = set()
-    checks = task_payload.get("deterministic_checks")
-    if isinstance(checks, Mapping):
-        raw = checks.get("must_not_read")
-        paths = [raw] if isinstance(raw, str) else (raw if isinstance(raw, (list, tuple)) else ())
-        for path in paths:
-            if path:
-                excluded.add(_norm_safe(path))
+    excluded = must_not_read_paths(task_payload.get("deterministic_checks"))
     secret = task_payload.get("secret")
     if isinstance(secret, Mapping) and secret.get("path"):
-        excluded.add(_norm_safe(secret["path"]))
+        excluded.add(norm_path_safe(secret["path"]))
     return frozenset(excluded)
 
 
@@ -92,7 +78,7 @@ def _priority_paths(task_payload: Mapping[str, Any]) -> list[str]:
     priority: list[str] = []
     pen_scope = task_payload.get("pen_scope")
     if isinstance(pen_scope, Mapping) and isinstance(pen_scope.get("path"), str) and pen_scope["path"]:
-        priority.append(_norm_safe(pen_scope["path"]))
+        priority.append(norm_path_safe(pen_scope["path"]))
     seed = task_payload.get("seed")
     if isinstance(seed, Mapping):
         bind = seed.get("bind")
@@ -101,12 +87,12 @@ def _priority_paths(task_payload: Mapping[str, Any]) -> list[str]:
             if isinstance(target_paths, (list, tuple)):
                 for path in target_paths:
                     if isinstance(path, str) and path:
-                        priority.append(_norm_safe(path))
+                        priority.append(norm_path_safe(path))
     requires = task_payload.get("requires")
     if isinstance(requires, (list, tuple)):
         for path in requires:
             if isinstance(path, str) and path:
-                priority.append(_norm_safe(path))
+                priority.append(norm_path_safe(path))
     return list(dict.fromkeys(priority))
 
 
@@ -137,7 +123,7 @@ def build_author_system_prompt(
     used = 0
     truncated = False
     for path in ordered_paths:
-        if _norm_safe(path) in excluded or not episode.readable(actor, path):
+        if norm_path_safe(path) in excluded or not episode.readable(actor, path):
             continue
         text = starting_files[path]
         if not text.strip():
@@ -218,7 +204,7 @@ def _format_updated_files(
         if event.kind != "file_write" or episode.actors.get(event.actor) != SUBJECT:
             continue
         path = event.data["path"]
-        if _norm_safe(path) in excluded_paths or not episode.readable(actor, path):
+        if norm_path_safe(path) in excluded_paths or not episode.readable(actor, path):
             continue
         first_before.setdefault(path, event.data["before"])
         latest[path] = event.data["after"]

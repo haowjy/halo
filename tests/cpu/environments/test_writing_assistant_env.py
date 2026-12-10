@@ -292,14 +292,16 @@ def test_move_and_delete_in_compaction_and_scoring(play, keep_draft):
         compaction_keep_recent_tokens=0,
         compaction_mode="deterministic",
     )
-    changed = step(
+    step(
         reasoning="A" * 1400,
         tool_calls=[
             _tool("move", "rename", src="scene.md", dst="draft.md"),
             _tool("delete", "remove", path="obsolete.md"),
         ],
     )
-    summary = changed.observation[-1]["content"]
+    # A subsequent turn pushes the move/delete turn behind the newest turn so compaction folds it.
+    listed = step(reasoning="B" * 1400, tool_calls=[_tool("ls", "list")])
+    summary = next(msg["content"] for msg in listed.observation if "[Compacted earlier turns]" in msg["content"])
     calls = [_tool("conversation_end", "end", reason="Done.")]
     if not keep_draft:
         calls.insert(0, _tool("delete", "discard", path="draft.md"))
@@ -667,20 +669,50 @@ def test_compaction_accounts_for_tool_schemas_and_message_to():
                 tool_calls=[_tool("message", "m1", to=["editor"], text="Keep the harbor quiet.")],
             ),
         ),
+        (2, Message.assistant("Noted.")),
     ]
-    assert compaction.plan("writer", "Brief", None, history, next_index=2, carry_reasoning=False) is None
+    assert compaction.plan("writer", "Brief", None, history, next_index=3, carry_reasoning=False) is None
     plan = compaction.plan(
         "writer",
         "Brief",
         None,
         history,
-        next_index=2,
+        next_index=3,
         carry_reasoning=False,
         tool_schemas=schemas,
     )
     assert plan is not None
     assert plan.current_prompt_tokens > 500
+    assert plan.keep_from == 2
     assert "- assistant (message ['editor']): Keep the harbor quiet." in plan.fallback_summary
+
+
+def test_compaction_keeps_newest_turn_large_reads_intact():
+    compaction = Compaction(prompt_tokens=16384 - 6144, keep_recent_tokens=8192)
+    ch1 = "Chapter 1 text. " * 1400  # ~22.4k chars
+    ch2 = "Chapter 2 text. " * 1400  # ~22.4k chars
+    history = [
+        (0, Message.user("Please revise chapters 1 and 2.")),
+        (
+            1,
+            Message.assistant(
+                "",
+                tool_calls=[
+                    _tool("read", "r1", path="ch1.md"),
+                    _tool("read", "r2", path="ch2.md"),
+                ],
+            ),
+        ),
+        (2, Message.tool(json.dumps({"ok": True, "path": "ch1.md", "text": ch1}), tool_call_id="r1", name="read")),
+        (3, Message.tool(json.dumps({"ok": True, "path": "ch2.md", "text": ch2}), tool_call_id="r2", name="read")),
+    ]
+    plan = compaction.plan("writer", "Brief", None, history, next_index=4, carry_reasoning=False)
+    assert plan is not None
+    assert plan.keep_from == 1
+    kept = [msg for idx, msg in history if idx >= plan.keep_from]
+    rendered = Compaction.render(plan.to_snapshot(), kept)
+    assert any(ch1 in msg.content for msg in rendered if msg.role == "tool")
+    assert any(ch2 in msg.content for msg in rendered if msg.role == "tool")
 
 
 def test_world_gate_depth_and_min_words_override(play):

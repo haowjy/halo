@@ -1,7 +1,7 @@
 """Self-contained HF Jobs wrapper for 2xH200 Inkling-2-Mini GRPO runs.
 
 Starts the Transformers rollout server on GPU 1, logs 5-second nvidia-smi telemetry to
-`<output_dir>/gpu_telemetry.csv`, runs a zero-GPU-utilization hang watchdog, launches
+`<output_dir>/log/gpu_telemetry.csv`, runs a zero-GPU-utilization hang watchdog, launches
 `recipes.writing_assistant.train` on GPU 0 with `DIST_NCCL_TIMEOUT_MINUTES=105` and
 `HALO_DATASET_NUM_PROC=1`, tears everything down cleanly in `finally`, and optionally
 verifies the saved PEFT adapter loads through the rollout server with non-zero LoRA weights and
@@ -27,12 +27,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import psutil
 import yaml
-
-try:
-    import psutil
-except ImportError:  # pragma: no cover - optional host telemetry dependency
-    psutil = None
 
 DEFAULT_CONFIG = Path("recipes/writing_assistant/grpo-inkling2-mini.yaml")
 DEFAULT_TELEMETRY_INTERVAL_S = 5.0
@@ -137,33 +133,21 @@ def _query_nvidia_smi() -> list[tuple[str, float, str, str, str]]:
 
 
 def _query_host_metrics() -> tuple[float, float, float]:
-    """Return (load1, cpu_pct, ram_used_gib); falls back gracefully when psutil is absent."""
+    """Return (load1, cpu_pct, ram_used_gib)."""
     try:
         load1 = float(os.getloadavg()[0])
     except (AttributeError, OSError):
         load1 = 0.0
-    if psutil is not None:
-        return load1, float(psutil.cpu_percent(interval=None)), float(psutil.virtual_memory().used) / (1024**3)
-    ram_used_gib = 0.0
-    try:
-        meminfo: dict[str, int] = {}
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            key, _, rest = line.partition(":")
-            if key in ("MemTotal", "MemAvailable"):
-                meminfo[key] = int(rest.strip().split()[0])
-        if "MemTotal" in meminfo and "MemAvailable" in meminfo:
-            ram_used_gib = max(0, meminfo["MemTotal"] - meminfo["MemAvailable"]) / (1024**2)
-    except (OSError, ValueError, IndexError):
-        pass
-    return load1, 0.0, ram_used_gib
+    return load1, float(psutil.cpu_percent(interval=None)), float(psutil.virtual_memory().used) / (1024**3)
 
 
 class _LogStreamer:
     """Daemon tail thread that mirrors a growing log file to stdout so `hf jobs logs` stays live."""
 
-    def __init__(self, path: Path, *, poll_s: float = 0.25) -> None:
+    def __init__(self, path: Path, *, poll_s: float = 0.25, start_offset: int = 0) -> None:
         self._path = path
         self._poll_s = poll_s
+        self._start_offset = start_offset
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"log-stream-{path.name}", daemon=True)
 
@@ -182,6 +166,8 @@ class _LogStreamer:
                 return
             self._stop.wait(self._poll_s)
         with self._path.open("rb") as handle:
+            if self._start_offset > 0:
+                handle.seek(self._start_offset)
             while True:
                 chunk = handle.read(65536)
                 if chunk:
@@ -256,8 +242,7 @@ class _GpuTelemetryAndWatchdog:
         idle_since: float | None = None
         # Model loading and dataset mapping run no kernels, so the short limit applies only once a GPU has worked.
         seen_busy = False
-        if psutil is not None:
-            psutil.cpu_percent(interval=None)
+        psutil.cpu_percent(interval=None)
         with self._csv_path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
             if write_header:
@@ -421,26 +406,12 @@ def verify_adapter(base_model: str, adapter_dir: Path, *, device: str = "auto") 
     )
 
     print(f"[run_hf_job] Verifying adapter {adapter_dir} on {base_model} ({device})", flush=True)  # noqa: T201
+    lora_b_count, nonzero_lora_b, max_lora_b_norm = _check_adapter_lora_b_on_disk(adapter_dir)
     # Inkling-2-Mini is an image-text-to-text model with Halo patches: the server picks the loader and resolves
     # the adapter layout, so this checks the same path rollouts and evals load the adapter through.
     server = load_server(ServerSettings(model=base_model, device=device))
     server.load_adapter(LoadAdapterRequest(lora_name="verify", lora_path=str(adapter_dir)))
     model = server.base
-
-    lora_b_count = 0
-    nonzero_lora_b = 0
-    max_lora_b_norm = 0.0
-    for name, param in model.named_parameters():
-        if "lora_B" in name:
-            lora_b_count += 1
-            norm = float(param.detach().float().norm().item())
-            if norm > 0.0:
-                nonzero_lora_b += 1
-                max_lora_b_norm = max(max_lora_b_norm, norm)
-    if lora_b_count == 0:
-        raise RuntimeError(f"No lora_B parameters found in adapter {adapter_dir}")
-    if nonzero_lora_b == 0:
-        raise RuntimeError(f"All {lora_b_count} lora_B parameters in {adapter_dir} are zero (untrained checkpoint)")
 
     inputs = server.tokenizer("The ferry arrived at dawn.", return_tensors="pt").to(model.device)
     with torch.no_grad():
@@ -477,9 +448,11 @@ def run_job(args: argparse.Namespace) -> int:
     host, port = _parse_server_host_port(rollout_url)
     health_url = f"http://{host}:{port}/health"
 
-    server_log_path = output_dir / "rollout_server.log"
-    trainer_log_path = output_dir / "trainer.log"
-    telemetry_csv_path = output_dir / "gpu_telemetry.csv"
+    log_dir = output_dir / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    server_log_path = log_dir / "rollout_server.log"
+    trainer_log_path = log_dir / "trainer.log"
+    telemetry_csv_path = log_dir / "gpu_telemetry.csv"
 
     telemetry = _GpuTelemetryAndWatchdog(
         telemetry_csv_path,
@@ -519,6 +492,16 @@ def run_job(args: argparse.Namespace) -> int:
     train_args = list(args.train_args)
     if not has_output_dir:
         train_args.append(f"--output_dir={output_dir}")
+    has_resume = any(
+        arg == "--resume_from_checkpoint" or arg.startswith("--resume_from_checkpoint=") for arg in train_args
+    )
+    has_checkpoint = any(child.is_dir() and child.name.startswith("checkpoint-") for child in output_dir.iterdir())
+    if has_checkpoint and not has_resume:
+        print(  # noqa: T201
+            f"[run_hf_job] Existing checkpoint-* found in {output_dir}; appending --resume_from_checkpoint=True",
+            flush=True,
+        )
+        train_args.append("--resume_from_checkpoint=True")
 
     trainer_cmd = [
         sys.executable,
@@ -534,15 +517,16 @@ def run_job(args: argparse.Namespace) -> int:
     trainer_env["CUDA_VISIBLE_DEVICES"] = str(args.trainer_gpu)
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
-    trainer_env.setdefault("WA_EPISODE_LOG", str(output_dir / "episodes.jsonl"))
+    trainer_env.setdefault("WA_EPISODE_LOG", str(log_dir / "episodes.jsonl"))
 
     rc = 1
     server_base_url = f"http://{host}:{port}"
-    log_streamer = _LogStreamer(trainer_log_path)
+    trainer_log_offset = trainer_log_path.stat().st_size if trainer_log_path.exists() else 0
+    log_streamer = _LogStreamer(trainer_log_path, start_offset=trainer_log_offset)
     try:
         telemetry.start()
         print(f"[run_hf_job] Starting rollout server on GPU {args.rollout_gpu}: {' '.join(server_cmd)}", flush=True)  # noqa: T201
-        with server_log_path.open("wb") as server_log_handle:
+        with server_log_path.open("ab") as server_log_handle:
             server_proc = subprocess.Popen(  # noqa: S603 - controlled argv
                 server_cmd,
                 env=server_env,
@@ -552,7 +536,7 @@ def run_job(args: argparse.Namespace) -> int:
             _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
 
             print(f"[run_hf_job] Starting trainer on GPU {args.trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
-            with trainer_log_path.open("wb") as trainer_log_handle:
+            with trainer_log_path.open("ab") as trainer_log_handle:
                 trainer_proc = subprocess.Popen(  # noqa: S603 - controlled argv
                     trainer_cmd,
                     env=trainer_env,

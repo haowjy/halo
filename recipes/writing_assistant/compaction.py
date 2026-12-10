@@ -87,10 +87,6 @@ class Compaction:
             )
 
     @dataclass(slots=True)
-    class Prompt(Message):
-        actor: str = ""
-
-    @dataclass(slots=True)
     class Snapshot(Message):
         actor: str = ""
         keep_from: int = 0
@@ -101,14 +97,10 @@ class Compaction:
         if not 0 <= self.keep_recent_tokens < self.prompt_tokens:
             raise ValueError("Compaction needs 0 <= keep recent < context window minus reserve.")
 
-    @classmethod
-    def prompt_message(cls, actor: str, *, has_history_lookup: bool = True) -> Prompt:
+    @staticmethod
+    def prompt_message(*, has_history_lookup: bool = True) -> Message:
         hint = _HISTORY_LOOKUP_HINT if has_history_lookup else ""
-        return cls.Prompt(
-            role="user",
-            content=f"{_COMPACTION_PROMPT_BASE}{hint}{_COMPACTION_PROMPT_TAIL}",
-            actor=actor,
-        )
+        return Message.user(f"{_COMPACTION_PROMPT_BASE}{hint}{_COMPACTION_PROMPT_TAIL}")
 
     @staticmethod
     def render(snapshot: Snapshot | None, history: list[Message]) -> list[Message]:
@@ -156,6 +148,13 @@ class Compaction:
             # An assistant's calls and their tool replies must survive or be compacted together.
             if visible[i].role != "tool":
                 cut = i
+
+        # Never compact away the newest turn (assistant + its tool replies, or a trailing user delivery).
+        last_turn = next((i for i in reversed(range(len(visible))) if visible[i].role != "tool"), None)
+        if last_turn is not None:
+            cut = min(cut, last_turn)
+        if cut == 0:
+            return None
 
         older = prior.content.splitlines() if prior else []
         for message in visible[:cut]:

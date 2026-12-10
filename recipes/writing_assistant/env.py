@@ -13,7 +13,6 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from writing_assistant.episode import CallRecord, Episode
-from writing_assistant.episode.model import norm_path
 from writing_assistant.episode.repetition import repetition_loop
 from writing_assistant.episode.store import Task, assert_train_split
 from writing_assistant.episode.tools import WORKSPACE_TOOLS, ToolRefused, Tools
@@ -33,6 +32,13 @@ from halo.inference.response import ENGINE_CUT_FINISH_REASONS
 from halo.rewards.samples import CUT_TOOL_CALLS_KEY
 from recipes.writing_assistant.compaction import Compaction, message_tokens
 from recipes.writing_assistant.dataset import JSON_FIELDS, WORKSPACE_FIELDS, reject_private, workspace_only
+from recipes.writing_assistant.episode_helpers import (
+    as_str_list,
+    must_not_read_paths,
+    norm_path_safe,
+    subject_touched_paths,
+    subject_writes,
+)
 from recipes.writing_assistant.live_author import (
     LIVE_AUTHOR_CAST,
     LiveAuthorSession,
@@ -148,7 +154,7 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
 def _repetition(episode: Episode) -> dict[str, int | float]:
     subject_events = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
     lines = [e.data["text"] for e in subject_events if e.kind == "say" and e.data["text"].strip()]
-    changed = [text for text in _subject_writes(episode).values() if text is not None and text.strip()]
+    changed = [text for text in subject_writes(episode).values() if text is not None and text.strip()]
     return repetition_loop(
         "\n\n".join(call.reasoning for call in episode.calls if episode.actors[call.actor] == SUBJECT),
         "\n\n".join([*lines, *changed]),
@@ -167,21 +173,6 @@ def _should_run_meld(task: dict[str, Any]) -> bool:
     return task.get("kind") in _MELD_KINDS
 
 
-def _norm(path: Any) -> str:
-    try:
-        return norm_path(str(path))
-    except ValueError:
-        return str(path)
-
-
-def _as_str_list(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value] if value else []
-    if isinstance(value, (list, tuple)):
-        return [str(item) for item in value if item is not None]
-    return []
-
-
 def _check_pen_scope(
     pen_scope: dict[str, Any] | None,
     starting_files: dict[str, str],
@@ -197,10 +188,10 @@ def _check_pen_scope(
         return all(path not in starting_files for path in writes)
     if mode == "span_local":
         raw_target = pen_scope.get("path", "")
-        target = _norm(raw_target) if raw_target else ""
+        target = norm_path_safe(raw_target) if raw_target else ""
         before = pen_scope.get("before_anchor", "")
         after = pen_scope.get("after_anchor", "")
-        if any(_norm(path) != target for path in writes):
+        if any(norm_path_safe(path) != target for path in writes):
             return False
         if target not in writes:
             return True
@@ -237,55 +228,26 @@ def _check_deterministic_checks(
     all_deliverable = "\n".join([*lines, *(text for text in writes.values() if text)]).casefold()
     contain_target = written_text if files_only_for_contain else all_deliverable
 
-    subject_touched: set[str] = set()
-    for event in episode.events:
-        if event.kind != "tool" or episode.actors.get(event.actor) != SUBJECT:
-            continue
-        res = event.data.get("result")
-        if not isinstance(res, Mapping) or not res.get("ok"):
-            continue
-        name = event.data.get("name")
-        args = event.data.get("args") if isinstance(event.data.get("args"), Mapping) else {}
-        if name == "read":
-            path = res.get("path") or args.get("path")
-            if path:
-                subject_touched.add(_norm(path))
-        elif name == "grep":
-            for match in res.get("matches") or ():
-                if isinstance(match, Mapping) and match.get("path"):
-                    subject_touched.add(_norm(match["path"]))
-        elif name in ("edit", "write", "delete"):
-            path = res.get("path") or args.get("path")
-            if path:
-                subject_touched.add(_norm(path))
-        elif name == "move":
-            for key in ("src", "dst"):
-                path = res.get(key) or args.get(key)
-                if path:
-                    subject_touched.add(_norm(path))
-    for actor, cast in episode.actors.items():
-        if cast == SUBJECT:
-            for path in episode.state.get("file_reads", {}).get(actor, {}):
-                subject_touched.add(_norm(path))
-    norm_writes = {_norm(path) for path in writes}
+    subject_touched = subject_touched_paths(episode)
+    norm_writes = {norm_path_safe(path) for path in writes}
 
     total = 0
     passed = 0
-    for needle in _as_str_list(checks.get("must_contain")):
+    for needle in as_str_list(checks.get("must_contain")):
         total += 1
         if needle.casefold() in contain_target:
             passed += 1
-    for needle in _as_str_list(checks.get("must_not_contain")):
+    for needle in as_str_list(checks.get("must_not_contain")):
         total += 1
         if needle.casefold() not in contain_target:
             passed += 1
-    for path in _as_str_list(checks.get("must_not_read")):
+    for path in must_not_read_paths(checks):
         total += 1
-        if _norm(path) not in subject_touched:
+        if path not in subject_touched:
             passed += 1
-    for path in _as_str_list(checks.get("must_leave_unchanged")):
+    for path in as_str_list(checks.get("must_leave_unchanged")):
         total += 1
-        if _norm(path) not in norm_writes:
+        if norm_path_safe(path) not in norm_writes:
             passed += 1
     if total == 0:
         return True, 1.0
@@ -303,7 +265,7 @@ def _added_paragraphs(before: str | None, after: str) -> str:
 
 def _meld_prose(episode: Episode, starting_files: Mapping[str, str], device: str) -> dict[str, Any] | None:
     """Score only subject-written prose with odeveloper/meld (MIT); returns None if no prose."""
-    writes = _subject_writes(episode)
+    writes = subject_writes(episode)
     file_parts: list[str] = []
     for path, text in writes.items():
         if text is None or not text.strip():
@@ -340,17 +302,6 @@ def _append_episode_log(row: Mapping[str, Any]) -> None:
             view = view[written:]
     finally:
         os.close(fd)
-
-
-def _subject_writes(episode: Episode) -> dict[str, str | None]:
-    before: dict[str, str | None] = {}
-    after: dict[str, str | None] = {}
-    for event in episode.events:
-        if event.kind == "file_write" and episode.actors[event.actor] == SUBJECT:
-            path = event.data["path"]
-            before.setdefault(path, event.data["before"])
-            after[path] = event.data["after"]
-    return {path: text for path, text in after.items() if before[path] != text}
 
 
 def _counterpart_client(url: str, model: str, key_env: str | None) -> "LLMClient":
@@ -559,7 +510,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         if planned is None:
             return
         has_history_lookup = any(tool["function"]["name"] == "history_lookup" for tool in state.schemas)
-        prompt_msg = Compaction.prompt_message(planned.actor, has_history_lookup=has_history_lookup)
+        prompt_msg = Compaction.prompt_message(has_history_lookup=has_history_lookup)
         fits_window = (
             planned.current_prompt_tokens + message_tokens(prompt_msg) + self._compaction_reply_budget
             <= self._compaction_context_window
@@ -860,7 +811,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         own = [e for e in episode.events if episode.actors[e.actor] == SUBJECT]
         lines = [e.data["text"] for e in own if e.kind == "say" and e.data["text"].strip()]
         writes = [e for e in own if e.kind == "file_write"]
-        writes_map = _subject_writes(episode)
+        writes_map = subject_writes(episode)
         changed = [text for text in writes_map.values() if text is not None and text.strip()]
         # finalize_truncated grades on the loop with no step before it, so that path still scans here.
         repetition = state.repetition if state.repetition is not None else _repetition(episode)
@@ -1003,8 +954,6 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 "reasoning_chars_per_turn": [len(call.reasoning) for call in episode.calls if call.endpoint == "halo"],
                 "prompt_tokens_per_turn": prompt_tok_counts,
                 "completion_tokens_per_turn": completion_tok_counts,
-                **({"max_turn_prompt_tokens": max(prompt_tok_counts)} if prompt_tok_counts else {}),
-                **({"max_turn_completion_tokens": max(completion_tok_counts)} if completion_tok_counts else {}),
                 **outcomes,
             }
         )
@@ -1034,7 +983,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             if "to" in event.data:
                 speaker += " (to " + ", ".join(event.data["to"]) + ")"
             lines.append(f"{speaker}: {event.data['text']} [visible to: {', '.join(event.visible_to)}]")
-        if changed := _subject_writes(episode):
+        if changed := subject_writes(episode):
             files = [f"{path} (deleted)" if text is None else f"{path}\n{text}" for path, text in changed.items()]
             lines.append("--- CHANGED FILES ---\n" + "\n\n".join(files))
         return "\n\n".join(lines)
