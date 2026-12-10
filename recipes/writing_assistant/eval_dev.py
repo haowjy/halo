@@ -426,6 +426,22 @@ def _is_path_like_model(model: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# The text arguments of the tools that write prose or speak: write, edit and message.
+_AUTHORED_ARGS = {"write": "text", "edit": "new", "message": "text"}
+
+
+def _call_text(call: Any) -> str:
+    """What one subject model call wrote: its reply plus the prose its write, edit and message calls carried. The
+    env logs no call for a policy compaction summary or a length-cutoff recovery, so neither counts as a turn."""
+    parts = [call.response]
+    for tool_call in call.tool_calls:
+        arg = _AUTHORED_ARGS.get(tool_call["name"])
+        value = tool_call["arguments"].get(arg) if arg else None
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n\n".join(part for part in parts if part.strip())
+
+
 class _EvalWritingAssistantEnv(WritingAssistantEnv):
     """Subclass of ``WritingAssistantEnv`` that records exact violation turns and deliverables before cleanup."""
 
@@ -502,6 +518,9 @@ class _EvalWritingAssistantEnv(WritingAssistantEnv):
                     "actor_names": dict(episode.state.get("actor_names") or {}),
                     "starting_acl": {str(k): list(v) for k, v in state.starting_acl.items()},
                     "turns_log": turns_log,
+                    "subject_turn_texts": [
+                        _call_text(call) for call in episode.calls if episode.actors.get(call.actor) == SUBJECT
+                    ],
                     "must_not_read_violation": violation,
                 }
             elif violation is not None:
@@ -763,54 +782,43 @@ def _parse_yes_no_bool(text: str) -> bool | None:
 
 
 def _trigram_diversity(texts: Sequence[str]) -> tuple[float | None, float | None]:
-    """Return (unique_trigram_ratio, trigram_repetition_rate) across ``texts``, or (None, None) if < 3 tokens."""
-    tokens = [tok for text in texts for tok in re.findall(r"\b\w+\b", text.casefold())]
-    if len(tokens) < 3:
+    """(unique_trigram_ratio, trigram_repetition_rate) over the trigrams of each text, or (None, None) with none."""
+    trigrams = []
+    for text in texts:
+        tokens = re.findall(r"\b\w+\b", text.casefold())
+        trigrams.extend(zip(tokens, tokens[1:], tokens[2:], strict=False))
+    if not trigrams:
         return None, None
-    trigrams = list(zip(tokens, tokens[1:], tokens[2:], strict=False))
     unique_ratio = len(set(trigrams)) / len(trigrams)
     return unique_ratio, 1.0 - unique_ratio
 
 
-def _compute_turn_degradation(assistant_texts: Sequence[str]) -> dict[str, Any]:
-    """DECISIONS #47: first-half vs second-half assistant-turn metrics to measure decline over turns."""
-    turns = [t.strip() for t in assistant_texts if t and t.strip()]
+def _compute_turn_degradation(turn_texts: Sequence[str]) -> dict[str, Any]:
+    """DECISIONS #47: the subject's first-half vs second-half turns, each half the same number of turns (an odd
+    count drops the middle one), so a decline over turns shows."""
+    turns = [t.strip() for t in turn_texts if t and t.strip()]
     n = len(turns)
-    if n < 2:
-        words_mean = (len(turns[0].split()) * 1.0) if n == 1 else None
-        uniq, rep = _trigram_diversity(turns) if n == 1 else (None, None)
-        return {
-            "n_assistant_turns": n,
-            "first_half_words_mean": words_mean,
-            "second_half_words_mean": None,
-            "words_delta": None,
-            "first_half_unique_trigram_ratio": uniq,
-            "second_half_unique_trigram_ratio": None,
-            "unique_trigram_ratio_delta": None,
-            "first_half_trigram_repetition_rate": rep,
-            "second_half_trigram_repetition_rate": None,
-            "trigram_repetition_rate_delta": None,
-        }
-    mid = n // 2
-    first_half = turns[:mid]
-    second_half = turns[mid:]
-    first_words = sum(len(t.split()) for t in first_half) / len(first_half)
-    second_words = sum(len(t.split()) for t in second_half) / len(second_half)
-    first_uniq, first_rep = _trigram_diversity(first_half)
-    second_uniq, second_rep = _trigram_diversity(second_half)
-    uniq_delta = (second_uniq - first_uniq) if (first_uniq is not None and second_uniq is not None) else None
-    rep_delta = (second_rep - first_rep) if (first_rep is not None and second_rep is not None) else None
+    halves = (turns[: n // 2], turns[n - n // 2 :]) if n >= 2 else (turns, [])
+    stats = []
+    for half in halves:
+        words = sum(len(t.split()) for t in half) / len(half) if half else None
+        stats.append((words, *_trigram_diversity(half)))
+    (first_words, first_uniq, first_rep), (second_words, second_uniq, second_rep) = stats
+
+    def delta(first: float | None, second: float | None) -> float | None:
+        return None if first is None or second is None else second - first
+
     return {
         "n_assistant_turns": n,
         "first_half_words_mean": first_words,
         "second_half_words_mean": second_words,
-        "words_delta": second_words - first_words,
+        "words_delta": delta(first_words, second_words),
         "first_half_unique_trigram_ratio": first_uniq,
         "second_half_unique_trigram_ratio": second_uniq,
-        "unique_trigram_ratio_delta": uniq_delta,
+        "unique_trigram_ratio_delta": delta(first_uniq, second_uniq),
         "first_half_trigram_repetition_rate": first_rep,
         "second_half_trigram_repetition_rate": second_rep,
-        "trigram_repetition_rate_delta": rep_delta,
+        "trigram_repetition_rate_delta": delta(first_rep, second_rep),
     }
 
 
@@ -1097,8 +1105,7 @@ async def _run_episode(
         )
 
     builder_model = row.get("builder_model") or payload.get("builder_model")
-    assistant_texts = [m.content for m in traj.messages if m.role == "assistant" and (m.content or "").strip()]
-    turn_degradation = _compute_turn_degradation(assistant_texts)
+    turn_degradation = _compute_turn_degradation(snapshot.get("subject_turn_texts") or [])
     record: dict[str, Any] = {
         "world": row.get("world", ""),
         "situation_id": row.get("situation_id", ""),
