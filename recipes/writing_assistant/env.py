@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import time
@@ -46,9 +47,17 @@ from recipes.writing_assistant.live_author import (
     build_author_system_prompt,
     make_meld_scorer,
 )
+from recipes.writing_assistant.stage2_snapshots import (
+    format_prior_context_delivery,
+    passes_graduation_gate,
+    snapshot_from_episode,
+    write_snapshot,
+)
 
 if TYPE_CHECKING:
     from writing_assistant.llm.client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 _STATE = "writing_assistant_state"
 _OUTCOMES = "writing_assistant_outcomes"
@@ -116,6 +125,7 @@ class _Situation:
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
     situation_id: str = ""
+    world: str = ""
 
     def record_stall(self, signal: tuple[tuple[str, str], ...] = ()) -> None:
         self.consecutive_stalls = (self.consecutive_stalls + 1 if signal == self.last_stall else 1) if signal else 0
@@ -603,6 +613,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             _active_judges(task, episode),
             live_author=live_author_session,
             situation_id=str(context["situation_id"]),
+            world=str(context.get("world", "")),
         )
         _append_episode_log(
             {
@@ -617,6 +628,14 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             live_author_session.sync_event_cursor(episode)
         if delivery is None:
             raise ValueError(f"{episode.ep_id}: the opening reaches no subject actor")
+        prior_context = task.payload.get("prior_context")
+        if isinstance(prior_context, str) and prior_context.strip():
+            delivery = _Delivery(
+                role=delivery.role,
+                content=format_prior_context_delivery(prior_context, delivery.content),
+                actor=delivery.actor,
+                brief=delivery.brief,
+            )
         slices: dict[str, str] = {"kind": task.kind}
         if isinstance(seed := task.payload.get("seed"), dict) and seed.get("action"):
             slices["action"] = str(seed["action"])
@@ -960,7 +979,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         # A policy stall is a scored failure, not an infrastructure fault.
         if episode.status == "failed" and episode.failure_reason != "stall_loop":
             return self._invalid_grade(trajectory, episode.failure_reason)
-        return EpisodeGrade(
+        grade = EpisodeGrade(
             float(success),
             {
                 "degenerate_loop": -min(0.3, 0.05 * (repeats + state.stalls)),
@@ -968,6 +987,35 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 "meld_ai_slop": -meld_penalty,
             },
         )
+        snapshot_dir = os.environ.get("WA_SNAPSHOT_DIR")
+        if snapshot_dir:
+            meld_p_ai = float(state.meld["p_ai"]) if state.meld is not None else None
+            total_stalls = state.stalls + repeats
+            repetition_loops = int(repetition["loop_count"])
+            if passes_graduation_gate(
+                completed=bool(complete),
+                solved=bool(success),
+                repetition_loops=repetition_loops,
+                stalls=total_stalls,
+                meld_p_ai=meld_p_ai,
+            ):
+                try:
+                    total_reward = grade.objective + sum(grade.shaping.values())
+                    snapshot = snapshot_from_episode(
+                        episode,
+                        world=state.world,
+                        situation_id=state.situation_id,
+                        reward=total_reward,
+                        solved=bool(success),
+                        completed=bool(complete),
+                        stalls=total_stalls,
+                        repetition_loops=repetition_loops,
+                        meld_p_ai=meld_p_ai,
+                    )
+                    write_snapshot(snapshot, snapshot_dir)
+                except Exception:
+                    logger.warning("Failed to write Stage-2 snapshot for %s", state.situation_id, exc_info=True)
+        return grade
 
     def _cut_short(self, trajectory: Trajectory) -> bool:
         return super()._cut_short(trajectory) or not trajectory.info[_OUTCOMES][SOLVE_RATE_KEY]

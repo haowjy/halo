@@ -558,6 +558,8 @@ def run_job(args: argparse.Namespace) -> int:
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
     trainer_env.setdefault("WA_EPISODE_LOG", str(log_dir / "episodes.jsonl"))
+    if args.snapshot_dir is not None:
+        trainer_env["WA_SNAPSHOT_DIR"] = str(args.snapshot_dir)
 
     rc = 1
     server_base_url = f"http://{host}:{port}"
@@ -681,6 +683,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--adapter-dir", type=Path, help="Explicit adapter directory for verification.")
     parser.add_argument("--verify-device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument(
+        "--snapshot-dir",
+        type=Path,
+        help="Optional directory for harvesting Stage-2 snapshots (sets WA_SNAPSHOT_DIR for trainer).",
+    )
     parser.add_argument("train_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to train.py.")
     return parser
 
