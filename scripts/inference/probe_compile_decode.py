@@ -100,7 +100,9 @@ def main() -> None:
     torch.manual_seed(17)
     configure_float32_matmul_precision()
     if args.model:
-        server = load_server(ServerSettings(model=args.model, device=args.device, dtype=args.dtype))
+        # load_server warms Inkling-2 relative FlexAttention kernels via a tiny backward pass.
+        with torch.enable_grad():
+            server = load_server(ServerSettings(model=args.model, device=args.device, dtype=args.dtype))
         model = server.base
     else:
         model = build_probe_model(device, dtype)
