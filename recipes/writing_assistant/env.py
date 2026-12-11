@@ -992,6 +992,11 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/live_author_wall_s": state.live_author_wall_s,
             "episode/meld_wall_s": state.meld_wall_s,
             "episode/live_author_empty_ends": float(live_author_empty_ends),
+            **(
+                {"episode/author_experience_score": float(state.live_author.experience_score)}
+                if state.live_author is not None and state.live_author.experience_score is not None
+                else {}
+            ),
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
@@ -1011,6 +1016,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 "gen_wall_s": max(0.0, outcomes["episode/wall_s"] - state.live_author_wall_s - state.meld_wall_s),
                 "live_author_wall_s": state.live_author_wall_s,
                 "meld_wall_s": state.meld_wall_s,
+                **(
+                    {
+                        "author_experience": {
+                            "score": state.live_author.experience_score,
+                            "note": state.live_author.experience_note,
+                        }
+                    }
+                    if state.live_author is not None and state.live_author.experience_score is not None
+                    else {}
+                ),
                 "author_finish_reasons": [
                     call.finish_reason for call in episode.calls if call.endpoint == "live_author"
                 ],

@@ -206,7 +206,8 @@ rewards:
           lines and changed files. Grade stated and clearly implied world or author constraints,
           but never mark a question no solely because [subject] broke an arbitrary formatting
           rule (such as "dialogue only, no stage directions") that only appears in hidden
-          reference_notes, or because of scripted NPCs' missing lines or speaker-tag bugs.
+          reference_notes, omitted an unrequested filename citation, or because of scripted
+          NPCs' missing lines or speaker-tag bugs.
           Score 1 if any answer is no, otherwise 0.
 
 dataset:

@@ -414,6 +414,7 @@ class LiveAuthorSession:
         reasoning_effort: str | None = "low",
         meld_scorer: MeldScorer | None = None,
         excluded_paths: frozenset[str] = frozenset(),
+        record_experience: bool = True,
     ) -> None:
         self._client = client
         self._model = model
@@ -426,10 +427,14 @@ class LiveAuthorSession:
         self._reasoning_effort = reasoning_effort
         self._meld_scorer = meld_scorer
         self._excluded_paths = excluded_paths
+        self._record_experience = record_experience
         self._messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         self._last_seen_event = 0
         self.turns_sent = 0
         self.meld_rejections = 0
+        self.experience_score: float | None = None
+        self.experience_note: str = ""
+        self._experience_recorded: bool = False
 
     def sync_event_cursor(self, episode: Episode) -> None:
         self._last_seen_event = len(episode.events)
@@ -459,6 +464,46 @@ class LiveAuthorSession:
                 tools_advertised=list(_AUTHOR_TOOL_NAMES),
             )
         )
+
+    async def _record_experience_rating(self, episode: Episode) -> None:
+        """Ask the author post-conversation (on cached prefix) to rate collaboration 1-5; non-fatal shadow signal."""
+        if not self._record_experience or self._experience_recorded or self.actor != "author":
+            return
+        self._experience_recorded = True
+        probe_messages = [
+            *self._messages,
+            {
+                "role": "user",
+                "content": (
+                    "Step out of role for a moment. Rate your experience collaborating with the co-writer from 1 "
+                    "(frustrating, missed what you wanted, had to fight them) to 5 (easy to work with, good instincts, "
+                    'got what you wanted smoothly). Reply with JSON only: {"score": 1-5, "note": "one short sentence"}'
+                ),
+            },
+        ]
+        try:
+            resp = await chat_completion(
+                self._client,
+                self._model,
+                probe_messages,
+                temperature=0.2,
+                max_tokens=256,
+                reasoning_effort=self._reasoning_effort,
+            )
+            raw = (resp.choices[0].message.content or "").strip()
+            start, end = raw.find("{"), raw.rfind("}")
+            if start == -1 or end <= start:
+                return
+            data = json.loads(raw[start : end + 1])
+            score = float(data["score"])
+            if not 1.0 <= score <= 5.0:
+                return
+            note = str(data.get("note") or "").strip()[:300]
+            self.experience_score = score
+            self.experience_note = note
+            episode.state["author_experience"] = {"score": score, "note": note}
+        except Exception:
+            return
 
     async def reply(self, episode: Episode, writer_text: str) -> str:
         """Produce the author's next line (or end the conversation) given the writer's reply and updated files."""
@@ -649,6 +694,7 @@ class LiveAuthorSession:
                     reasoning=last_reasoning,
                     finish_reason=last_finish_reason,
                 )
+                await self._record_experience_rating(episode)
                 return final_text
             if sent_text is not None and not rejected:
                 self.turns_sent += 1
