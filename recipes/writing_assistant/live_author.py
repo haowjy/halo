@@ -20,6 +20,109 @@ logger = logging.getLogger(__name__)
 
 LIVE_AUTHOR_CAST = "live_author"
 
+RP_POV_THIRD_PERSON_CHAR = "third_person_char"
+RP_POV_BOTH_THIRD = "both_third"
+RP_POV_FIRST_PERSON_CHAR = "first_person_char"
+RP_POV_SECOND_PERSON_GM = "second_person_gm"
+RP_POV_MODES: tuple[str, ...] = (
+    RP_POV_THIRD_PERSON_CHAR,
+    RP_POV_BOTH_THIRD,
+    RP_POV_FIRST_PERSON_CHAR,
+    RP_POV_SECOND_PERSON_GM,
+)
+RP_POV_DEFAULT_WEIGHTS: dict[str, float] = {
+    RP_POV_THIRD_PERSON_CHAR: 0.60,
+    RP_POV_BOTH_THIRD: 0.20,
+    RP_POV_FIRST_PERSON_CHAR: 0.10,
+    RP_POV_SECOND_PERSON_GM: 0.10,
+}
+
+
+def normalize_rp_pov(raw: Any) -> str | None:
+    """Validate and return a canonical RP POV mode, or None when unset."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    mode = raw.strip()
+    if mode not in RP_POV_MODES:
+        raise ValueError(f"Unknown rp_pov {mode!r}; expected one of {RP_POV_MODES}")
+    return mode
+
+
+def rp_subject_pov_instruction(rp_pov: str, *, char_name: str, partner_name: str) -> str:
+    """Return the explicit subject framing/POV and no-impersonation rule for a roleplay brief."""
+    mode = normalize_rp_pov(rp_pov)
+    if mode == RP_POV_THIRD_PERSON_CHAR:
+        return (
+            f"Roleplay framing (3rd-person limited): Write {char_name}'s narration, actions, dialogue, and limited "
+            f'thoughts strictly in 3rd-person limited ("{char_name} sets the ledger down...") and address '
+            f'{partner_name} as "you". Keep a consistent tense and POV throughout every reply. Never write, speak, '
+            f"or decide {partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). Act only on "
+            f"what {char_name} directly knows or has witnessed—never act on hidden lore or {partner_name}'s unspoken "
+            "thoughts."
+        )
+    if mode == RP_POV_BOTH_THIRD:
+        return (
+            f"Roleplay framing (both-3rd novel-style): Write {char_name}'s narration, actions, dialogue, and limited "
+            f'internal perspective strictly in 3rd-person limited ("{char_name} studies the ledger...") with a '
+            f"consistent tense, referring to {partner_name} in 3rd person. Never write, speak, or decide "
+            f"{partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). Act only on what "
+            f"{char_name} directly knows or has witnessed—never act on hidden lore or {partner_name}'s unspoken "
+            "thoughts."
+        )
+    if mode == RP_POV_FIRST_PERSON_CHAR:
+        return (
+            f'Roleplay framing (1st-person character): Write strictly in 1st person as {char_name} ("I ...") and '
+            f'address {partner_name} as "you", keeping a consistent tense and POV throughout every reply. Never '
+            f"write, speak, or decide {partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). "
+            f"Act only on what {char_name} directly knows or has witnessed—never act on hidden lore or "
+            f"{partner_name}'s unspoken thoughts."
+        )
+    if mode == RP_POV_SECOND_PERSON_GM:
+        return (
+            f"Roleplay framing (2nd-person GM / adventure): Act as the Game Master and scene narrator, portraying "
+            f'{char_name} and the surrounding scene in 2nd person ("The room goes quiet as you speak...", '
+            f'"{char_name} watches you across the table..."). Keep a consistent tense and POV. Describe only the '
+            f"environment, NPCs, and immediate consequences of {partner_name}'s last action—never write or decide "
+            f"{partner_name}'s next choice, dialogue, or internal thoughts (no godmoding or railroading). Reveal "
+            f"only what {partner_name} can perceive; never leak hidden or sealed lore."
+        )
+    raise ValueError(f"Unknown rp_pov {rp_pov!r}; expected one of {RP_POV_MODES}")
+
+
+def rp_counterpart_pov_instruction(rp_pov: str | None, display_name: str) -> str:
+    """Return the matching counterpart/user POV instruction for a roleplay mode."""
+    mode = normalize_rp_pov(rp_pov)
+    if mode is None:
+        return ""
+    if mode == RP_POV_THIRD_PERSON_CHAR:
+        return (
+            'Roleplay POV (1st-person user): Write your actions, dialogue, and brief reactions in 1st person ("I ...") '
+            'and address the other character as "you" (or by name). Keep a consistent tense. Describe only your own '
+            "actions and speech—never write the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_BOTH_THIRD:
+        return (
+            f"Roleplay POV (both-3rd novel-style): Write {display_name}'s actions, dialogue, and limited perspective "
+            f'strictly in 3rd person ("{display_name} sets the page down...") with a consistent tense, referring to '
+            f"the other character in 3rd person. Describe only {display_name}'s own actions and speech—never write "
+            "the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_FIRST_PERSON_CHAR:
+        return (
+            'Roleplay POV (1st-person): Write your actions and dialogue in 1st person ("I ...") and address the other '
+            'character as "you", keeping a consistent tense. Describe only your own actions and speech—never write '
+            "the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_SECOND_PERSON_GM:
+        return (
+            'Roleplay POV (1st-person player in a GM scene): Write your actions and dialogue in 1st person ("I ..."), '
+            "stating what you try to do or say without narrating the world's response, NPC reactions, or outcomes—"
+            "leave those to the narrator."
+        )
+    raise ValueError(f"Unknown rp_pov {rp_pov!r}; expected one of {RP_POV_MODES}")
+
 _AUTHOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -44,7 +147,7 @@ _AUTHOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "conversation_end",
-            "description": "End the session once your request is satisfied or you have what you need.",
+            "description": "End the conversation once you have what you need and the chat reaches a natural pause.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -212,7 +315,7 @@ def build_author_system_prompt(
         task_payload,
         style_key=episode.task_id,
         end_instruction=(
-            "Use the message tool to reply to the co-writer, or call conversation_end once your request is satisfied."
+            "Use the message tool to reply, or call conversation_end when you have what you need and the chat reaches a natural pause."
         ),
     )
     sections: list[str] = [brief]
@@ -220,9 +323,8 @@ def build_author_system_prompt(
     if agenda:
         numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
         sections.append(
-            "Session plan (work through these in order, one or two points at a time; react to what the co-writer "
-            "actually wrote or edited before moving on, and only call conversation_end once the plan is covered "
-            "or they stall):\n"
+            "Other things you want to work through as the chat goes (bring up one at a time, reacting to what they "
+            "actually wrote, and call conversation_end once you've covered them or they stall):\n"
             f"{numbered}"
         )
     files_section = _format_starting_files(
@@ -231,7 +333,7 @@ def build_author_system_prompt(
         task_payload,
         starting_files,
         max_world_chars=max_world_chars,
-        header="Workspace files (starting state — do not edit files yourself; react to what the co-writer changes):",
+        header="Your current project files (for reference only — let your co-writer make the edits):",
     )
     if files_section:
         sections.append(files_section)
@@ -249,6 +351,7 @@ def build_roleplay_counterpart_prompt(
     """Build a live roleplay counterpart's system prompt with strict ACL/secret file isolation."""
     actor_names = episode.state.get("actor_names") or {}
     system_prompts = episode.state.get("system_prompts") or {}
+    display_name = actor_names.get(actor) or ((task_payload.get("actors") or {}).get(actor) or {}).get("name") or actor
     brief = (system_prompts.get(actor) or "").strip()
     if not brief:
         actor_spec = (task_payload.get("actors") or {}).get(actor) or {}
@@ -257,7 +360,6 @@ def build_roleplay_counterpart_prompt(
             roster = f"\nPeople here: {', '.join(actor_names.values())}." if actor_names else ""
             brief = base_brief + roster
         else:
-            display_name = actor_names.get(actor, actor)
             brief = f"You are {display_name} in this scene."
 
     sections: list[str] = [
@@ -268,6 +370,9 @@ def build_roleplay_counterpart_prompt(
             "line, or call conversation_end once the exchange reaches a natural close."
         ),
     ]
+    pov_instruction = rp_counterpart_pov_instruction(task_payload.get("rp_pov"), display_name)
+    if pov_instruction:
+        sections.append(pov_instruction)
     agenda = counterpart_agenda_for(task_payload, actor, actor_names)
     if agenda:
         numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
@@ -415,6 +520,7 @@ class LiveAuthorSession:
         reasoning_effort: str | None = "low",
         meld_scorer: MeldScorer | None = None,
         excluded_paths: frozenset[str] = frozenset(),
+        record_experience: bool = True,
     ) -> None:
         self._client = client
         self._model = model
@@ -427,10 +533,14 @@ class LiveAuthorSession:
         self._reasoning_effort = reasoning_effort
         self._meld_scorer = meld_scorer
         self._excluded_paths = excluded_paths
+        self._record_experience = record_experience
         self._messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         self._last_seen_event = 0
         self.turns_sent = 0
         self.meld_rejections = 0
+        self.experience_score: float | None = None
+        self.experience_note: str = ""
+        self._experience_recorded: bool = False
 
     def sync_event_cursor(self, episode: Episode) -> None:
         self._last_seen_event = len(episode.events)
@@ -461,13 +571,78 @@ class LiveAuthorSession:
             )
         )
 
+    async def _record_experience_rating(self, episode: Episode) -> None:
+        """Ask the author post-conversation (on cached prefix) to rate collaboration 1-5; non-fatal shadow signal."""
+        if not self._record_experience or self._experience_recorded:
+            return
+        self._experience_recorded = True
+        probe_messages = [
+            *self._messages,
+            {
+                "role": "user",
+                "content": (
+                    "Step out of role for a moment. Rate your experience collaborating with the co-writer from 1 "
+                    "(frustrating, missed what you wanted, had to fight them) to 5 (easy to work with, good instincts, "
+                    'got what you wanted smoothly). Reply with JSON only: {"score": 1-5, "note": "one short sentence"}'
+                ),
+            },
+        ]
+        probe_kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": probe_messages,
+            "tools": _AUTHOR_TOOLS,
+            "tool_choice": "none",
+            "temperature": 0.2,
+            "max_tokens": 512,
+            "timeout": 30.0,
+        }
+        if self._reasoning_effort:
+            probe_kwargs["reasoning_effort"] = self._reasoning_effort
+        try:
+            resp = await chat_completion(self._client, **probe_kwargs)
+            raw = (resp.choices[0].message.content or "").strip()
+            start, end = raw.find("{"), raw.rfind("}")
+            if start == -1 or end <= start:
+                logger.warning("Author experience rating returned non-JSON for %s: %r", episode.ep_id, raw[:200])
+                return
+            data = json.loads(raw[start : end + 1])
+            score = float(data["score"])
+            if not 1.0 <= score <= 5.0:
+                logger.warning("Author experience rating out of range for %s: %r", episode.ep_id, score)
+                return
+            note = str(data.get("note") or "").strip()[:300]
+            self.experience_score = score
+            self.experience_note = note
+            episode.state["author_experience"] = {"score": score, "note": note}
+        except Exception:
+            logger.warning("Failed to record author experience rating for %s", episode.ep_id, exc_info=True)
+            return
+
+    async def _end_conversation(
+        self,
+        episode: Episode,
+        *,
+        at_event: int,
+        response: str = "",
+        reasoning: str = "",
+        finish_reason: str = "",
+    ) -> str:
+        episode.state["converse"]["ended"] = self.actor
+        self._record_call(
+            episode,
+            at_event=at_event,
+            response=response,
+            reasoning=reasoning,
+            finish_reason=finish_reason,
+        )
+        await self._record_experience_rating(episode)
+        return response
+
     async def reply(self, episode: Episode, writer_text: str) -> str:
         """Produce the author's next line (or end the conversation) given the writer's reply and updated files."""
         at_event = len(episode.events)
         if self.turns_sent >= self._max_followups:
-            episode.state["converse"]["ended"] = self.actor
-            self._record_call(episode, at_event=at_event, response="", finish_reason="max_followups")
-            return ""
+            return await self._end_conversation(episode, at_event=at_event, finish_reason="max_followups")
 
         updated = _format_updated_files(
             episode,
@@ -482,10 +657,7 @@ class LiveAuthorSession:
         if updated:
             parts.append(updated)
         if self.turns_sent + 1 >= self._max_followups:
-            parts.append(
-                "[Note: This is your final follow-up turn. Call conversation_end if your request is satisfied, "
-                "or send one brief closing note.]"
-            )
+            parts.append("[Note: Wrap up naturally on this turn or call conversation_end if you have what you need.]")
         user_content = "\n\n".join(parts) or "(The co-writer finished their turn without a text reply.)"
         self._messages.append({"role": "user", "content": user_content})
 
@@ -515,15 +687,12 @@ class LiveAuthorSession:
                 text = (msg.content or "").strip()
                 self._messages.append({"role": "assistant", "content": text})
                 if not text:
-                    episode.state["converse"]["ended"] = self.actor
-                    self._record_call(
+                    return await self._end_conversation(
                         episode,
                         at_event=at_event,
-                        response="",
                         reasoning=last_reasoning,
                         finish_reason=last_finish_reason,
                     )
-                    return ""
                 self.turns_sent += 1
                 self._record_call(
                     episode,
@@ -643,14 +812,13 @@ class LiveAuthorSession:
                 final_text = sent_text or ""
                 if final_text:
                     self.turns_sent += 1
-                self._record_call(
+                return await self._end_conversation(
                     episode,
                     at_event=at_event,
                     response=final_text,
                     reasoning=last_reasoning,
                     finish_reason=last_finish_reason,
                 )
-                return final_text
             if sent_text is not None and not rejected:
                 self.turns_sent += 1
                 self._record_call(
@@ -662,15 +830,12 @@ class LiveAuthorSession:
                 )
                 return sent_text
 
-        episode.state["converse"]["ended"] = self.actor
-        self._record_call(
+        return await self._end_conversation(
             episode,
             at_event=at_event,
-            response="",
             reasoning=last_reasoning,
             finish_reason=last_finish_reason,
         )
-        return ""
 
 
 def make_meld_scorer(semaphore: asyncio.Semaphore, device: str) -> MeldScorer:

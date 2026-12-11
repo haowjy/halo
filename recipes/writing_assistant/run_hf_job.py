@@ -695,7 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(forces enable_prefetch=false, colocated_rollout_sleep=true, and wakes the server before --verify-adapter)."
         ),
     )
-    parser.add_argument("--max-batch-size", type=int, default=32)
+    parser.add_argument("--max-batch-size", type=int, default=24)
     parser.add_argument("--batch-wait-ms", type=float, default=75.0)
     parser.add_argument(
         "--experts-implementation",

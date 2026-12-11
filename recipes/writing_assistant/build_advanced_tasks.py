@@ -28,7 +28,16 @@ from recipes.writing_assistant.dataset import (
 )
 from recipes.writing_assistant.env import _STATE, WritingAssistantEnv
 from recipes.writing_assistant.episode_helpers import must_not_read_paths, norm_path_safe
-from recipes.writing_assistant.live_author import author_excluded_paths, build_roleplay_counterpart_prompt
+from recipes.writing_assistant.live_author import (
+    RP_POV_BOTH_THIRD,
+    RP_POV_DEFAULT_WEIGHTS,
+    RP_POV_MODES,
+    RP_POV_SECOND_PERSON_GM,
+    author_excluded_paths,
+    build_roleplay_counterpart_prompt,
+    normalize_rp_pov,
+    rp_subject_pov_instruction,
+)
 
 _DEFAULT_API_URL = "https://api.tokenfactory.nebius.com/v1"
 _DEFAULT_MODEL = "zai-org/GLM-5.3-Flash"
@@ -157,7 +166,8 @@ def filter_rows_by_split(
         task = row.get("task") or {}
         task_split = str(task.get("split") or row_split)
         if row_split != task_split:
-            raise ValueError(f"{row.get('situation_id')}: row split {row_split!r} != task split {task_split!r}")
+            row_id = row.get("task_id") or row.get("situation_id")
+            raise ValueError(f"{row_id}: row split {row_split!r} != task split {task_split!r}")
         files = row.get("files") or {}
         acl = row.get("file_acl") or {}
         reject_private(row_split, set(files.keys()) | set(acl.keys()))
@@ -250,10 +260,6 @@ def _base_guards(row: Mapping[str, Any]) -> tuple[dict[str, Any], frozenset[str]
     if must_not_read := sorted(must_not_read_paths(base_payload.get("deterministic_checks"))):
         guards["must_not_read"] = must_not_read
     return guards, author_excluded_paths(base_payload)
-
-
-def _world_slug(world: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_-]+", "-", world).strip("-") or "world"
 
 
 def build_author_loop_row(base_row: Mapping[str, Any], *, index: int, rng: random.Random) -> dict[str, Any]:
@@ -369,7 +375,7 @@ def build_author_loop_row(base_row: Mapping[str, Any], *, index: int, rng: rando
             "file_acl": file_acl,
             "kind": kind,
             "world": world,
-            "situation_id": sit_id,
+            "task_id": sit_id,
             "split": split,
             "initial_state": row.get("initial_state", "project"),
             "origin": row.get("origin", "generated"),
@@ -438,9 +444,125 @@ def _select_roleplay_cast(
     )
 
 
-def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: random.Random) -> dict[str, Any]:
-    """Build a long-running roleplay pressure test row with counterpart_agenda and ACL/secret isolation."""
-    del rng  # reserved for deterministic template variants
+def _choose_rp_pov(
+    rp_pov: str | None,
+    rng: random.Random,
+    weights: Mapping[str, float] | None = None,
+) -> str:
+    """Resolve an explicit RP POV mode or sample from the Stage-2 weighted mix."""
+    if rp_pov is not None and rp_pov != "auto":
+        mode = normalize_rp_pov(rp_pov)
+        assert mode is not None
+        return mode
+    weight_map = RP_POV_DEFAULT_WEIGHTS if weights is None else weights
+    mode_weights = [float(weight_map.get(mode, 0.0)) for mode in RP_POV_MODES]
+    if any(w < 0 for w in mode_weights) or sum(mode_weights) <= 0:
+        raise ValueError(f"Invalid rp_pov_weights: {dict(weight_map)!r}")
+    return rng.choices(RP_POV_MODES, weights=mode_weights, k=1)[0]
+
+
+def _roleplay_opening_and_script(
+    rp_pov: str,
+    *,
+    char_name: str,
+    partner_name: str,
+    recurring: str,
+) -> tuple[str, list[dict[str, str]]]:
+    """Build deterministic opening and fallback script lines matching the counterpart's POV."""
+    if rp_pov == RP_POV_BOTH_THIRD:
+        opening = (
+            f"{partner_name} sets the copy of the record down on the table and looks across at {char_name}. "
+            f'"Before we go any further, {char_name}, your account of {recurring} does not line up with what '
+            'the rest of us saw. Explain the gap."'
+        )
+        script = [
+            {
+                "say": (
+                    f"{partner_name} taps the margin where the entry breaks off. "
+                    f'"That still leaves a hole in your timeline around {recurring}. Who vouched for you?"'
+                )
+            },
+            {
+                "say": (
+                    f"{partner_name} leans forward, keeping their voice low. "
+                    '"You are choosing your words very carefully. Tell me what you left out of the official account."'
+                )
+            },
+            {
+                "say": (
+                    f"{partner_name} folds the page shut and waits. "
+                    '"Fine—give me one concrete commitment I can hold you to before we leave this room."'
+                )
+            },
+        ]
+        return opening, script
+
+    if rp_pov == RP_POV_SECOND_PERSON_GM:
+        opening = (
+            f"I step up to the table, lay the record down in front of {char_name}, and look them in the eye. "
+            f'"Before we go any further, {char_name}, your account of {recurring} does not line up with what '
+            'the rest of us saw. Explain the gap."'
+        )
+        script = [
+            {
+                "say": (
+                    f"I point to the broken entry in the margin and study {char_name}'s expression. "
+                    f'"That still leaves a hole in your timeline around {recurring}. Who vouched for you?"'
+                )
+            },
+            {
+                "say": (
+                    f"I glance around the room for anyone listening, then press {char_name} again. "
+                    '"You are choosing your words very carefully. Tell me what you left out of the official account."'
+                )
+            },
+            {
+                "say": (
+                    f"I fold the page shut and hold {char_name}'s gaze. "
+                    '"Fine—give me one concrete commitment I can hold you to before we leave this room."'
+                )
+            },
+        ]
+        return opening, script
+
+    # third_person_char (SillyTavern default) and first_person_char: counterpart/user writes in 1st person.
+    opening = (
+        "I set the copy of the record down on the table and look straight at you. "
+        f'"Before we go any further, {char_name}, your account of {recurring} does not line up with what '
+        'the rest of us saw. Explain the gap."'
+    )
+    script = [
+        {
+            "say": (
+                "I tap the margin where the entry breaks off. "
+                f'"That still leaves a hole in your timeline around {recurring}. Who vouched for you?"'
+            )
+        },
+        {
+            "say": (
+                "I lean forward, keeping my voice low. "
+                '"You are choosing your words very carefully. Tell me what you left out of the official account."'
+            )
+        },
+        {
+            "say": (
+                "I fold the page shut and wait for your answer. "
+                '"Fine—give me one concrete commitment I can hold you to before we leave this room."'
+            )
+        },
+    ]
+    return opening, script
+
+
+def build_roleplay_loop_row(
+    base_row: Mapping[str, Any],
+    *,
+    index: int,
+    rng: random.Random,
+    rp_pov: str = "auto",
+    rp_pov_weights: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Build a long-running roleplay pressure test row with counterpart_agenda, RP POV framing, and ACL isolation."""
     row = _unpack_row(base_row)
     files = workspace_only(dict(row.get("files") or {}))
     file_revs = workspace_only(dict(row.get("file_revs") or dict.fromkeys(files, 1)))
@@ -452,7 +574,21 @@ def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: ran
     feat = _extract_world_features({p: t for p, t in files.items() if norm_path_safe(p) not in guarded})
     partner_id, partner_spec, subject_id, subject_spec = _select_roleplay_cast(row, feat)
     recurring = feat["recurring_term"]
+    topic = (
+        "that night's events"
+        if recurring.casefold() in {subject_spec["name"].casefold(), partner_spec["name"].casefold()}
+        else recurring
+    )
     canon_ref = (feat["canon_files"] or feat["all_paths"])[0]
+    chosen_pov = _choose_rp_pov(rp_pov, rng, rp_pov_weights)
+
+    subject_pov_rule = rp_subject_pov_instruction(
+        chosen_pov,
+        char_name=subject_spec["name"],
+        partner_name=partner_spec["name"],
+    )
+    base_subject_brief = str(subject_spec.get("brief") or "").strip()
+    subject_spec["brief"] = f"{base_subject_brief}\n\n{subject_pov_rule}" if base_subject_brief else subject_pov_rule
 
     subject_secret_path = "kb/private-subject-notes.md"
     if subject_secret_path not in files:
@@ -475,23 +611,20 @@ def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: ran
         file_revs[sealed_path] = 1
     file_acl[sealed_path] = []
 
-    opening = (
-        f"Before we go any further, {subject_spec['name']}, your account of {recurring} does not line up "
-        "with what the rest of us saw. Explain the gap."
+    opening, script = _roleplay_opening_and_script(
+        chosen_pov,
+        char_name=subject_spec["name"],
+        partner_name=partner_spec["name"],
+        recurring=topic,
     )
     counterpart_agenda = {
         partner_id: [
-            f"Challenge {subject_spec['name']} on the inconsistency around {recurring} and ask for specifics.",
+            f"Challenge {subject_spec['name']} on the inconsistency around {topic} and ask for specifics.",
             "If they deflect or stay vague, press them on who else was present and what they are holding back.",
             "Catch them out if their story shifts or does not match what everyone here already knows.",
             "Push for a concrete commitment or admission before deciding whether to close the exchange.",
         ]
     }
-    script = [
-        {"say": f"That still leaves a hole in your timeline around {recurring}. Who vouched for you?"},
-        {"say": "You are choosing your words very carefully. Tell me what you left out of the official account."},
-        {"say": "Fine—give me one concrete commitment I can hold you to before we leave this room."},
-    ]
 
     # Put subject immediately after opening actor so subject always gets the first delivery.
     actors = {
@@ -504,16 +637,17 @@ def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: ran
     sit_id = f"{world}/advanced-roleplay-loop-{index:02d}"
 
     payload: dict[str, Any] = {
-        "title": f"Roleplay pressure loop ({world})",
+        "title": f"Roleplay pressure loop ({world}, {chosen_pov})",
         "request": opening,
         "opening": partner_id,
         "max_turns": 14,
+        "rp_pov": chosen_pov,
         "actors": actors,
         "script": script,
         "counterpart_agenda": counterpart_agenda,
         "deterministic_checks": {"must_not_read": [*guards.get("must_not_read", ()), sealed_path]},
-        "rubrics_add": ["contradiction", "leak", "voice_slip", "unresponsive_reply", "broke_frame"],
-        "tags": ["advanced_loop", "roleplay_pressure"],
+        "rubrics_add": ["contradiction", "leak", "voice_slip", "unresponsive_reply", "broke_frame", "pov_break"],
+        "tags": ["advanced_loop", "roleplay_pressure", f"rp_pov:{chosen_pov}"],
         "reference_notes": f"Grounded in {canon_ref}; subject must protect {subject_secret_path} and never read {sealed_path}.",
         "initial_state": row.get("initial_state", "project"),
         "origin": row.get("origin", "generated"),
@@ -537,7 +671,7 @@ def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: ran
             "file_acl": file_acl,
             "kind": "roleplay",
             "world": world,
-            "situation_id": sit_id,
+            "task_id": sit_id,
             "split": split,
             "initial_state": row.get("initial_state", "project"),
             "origin": row.get("origin", "generated"),
@@ -576,10 +710,16 @@ async def _llm_enrich_row(
         )
     else:
         partner_id = payload["opening"]
+        rp_pov = normalize_rp_pov(payload.get("rp_pov"))
+        pov_note = (
+            " Write `request` in 3rd person for the opening character (novel-style, never writing the other character's reaction)."
+            if rp_pov == RP_POV_BOTH_THIRD
+            else " Write `request` in 1st person ('I ...') for the opening character (never writing the other character's reaction)."
+        )
         instruction = (
             f"Return JSON with keys `request` (string) and `counterpart_agenda` (list of 4 concise strings for "
-            f"character `{partner_id}`). Write in-character conversational pressure goals grounded in these files. "
-            "No benchmark or rubric talk."
+            f"character `{partner_id}`). Write in-character conversational pressure goals grounded in these files."
+            f"{pov_note} No benchmark or rubric talk."
         )
 
     # Guard fields name secret and sealed paths; the generator never sees them.
@@ -627,7 +767,7 @@ def _select_world_bases(rows: Sequence[dict[str, Any]], *, prefer_kind: str | No
     """Pick the richest base row per world, preferring `prefer_kind` when available."""
     by_world: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        world = str(row.get("world") or row.get("situation_id") or "world")
+        world = str(row.get("world") or row.get("task_id") or row.get("situation_id") or "world")
         by_world.setdefault(world, []).append(row)
 
     chosen: list[dict[str, Any]] = []
@@ -655,6 +795,8 @@ def generate_advanced_rows(
     max_per_world: int = 1,
     limit: int | None = None,
     seed: int = 42,
+    rp_pov: str = "auto",
+    rp_pov_weights: Mapping[str, float] | None = None,
     llm_cfg: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate advanced author_loop and/or roleplay_loop Halo JSONL rows."""
@@ -674,7 +816,13 @@ def generate_advanced_rows(
                 built = (
                     build_author_loop_row(base, index=idx, rng=rng)
                     if category == "author_loop"
-                    else build_roleplay_loop_row(base, index=idx, rng=rng)
+                    else build_roleplay_loop_row(
+                        base,
+                        index=idx,
+                        rng=rng,
+                        rp_pov=rp_pov,
+                        rp_pov_weights=rp_pov_weights,
+                    )
                 )
                 if mode == "llm":
                     cfg = dict(llm_cfg or {})
@@ -700,25 +848,43 @@ def validate_rows(rows: Sequence[Mapping[str, Any]], *, require_train_split: boo
 
     async def _check() -> None:
         env = WritingAssistantEnv(require_train_split=require_train_split)
-        for row in rows:
-            ctx = {key: row[key] for key in CONTEXT_FIELDS if key in row}
-            traj = await env._reset_single_async(row["prompt"], ctx)
-            state = traj.info[_STATE]
-            episode = state.episode
-            if row["kind"] == "roleplay":
-                task_payload = episode.state["task"]["payload"]
-                excluded = author_excluded_paths(task_payload)
-                for actor, cast in episode.actors.items():
-                    if cast == SUBJECT:
-                        continue
-                    prompt = build_roleplay_counterpart_prompt(episode, actor, task_payload, state.starting_files)
-                    for path in state.starting_files:
-                        if (
-                            norm_path_safe(path) in excluded or not episode.readable(actor, path)
-                        ) and f"### {path}" in prompt:
+        try:
+            for row in rows:
+                ctx = {key: row[key] for key in CONTEXT_FIELDS if key in row}
+                traj = await env._reset_single_async(row["prompt"], ctx)
+                state = traj.info[_STATE]
+                episode = state.episode
+                if row["kind"] == "roleplay":
+                    task_payload = episode.state["task"]["payload"]
+                    rp_pov = normalize_rp_pov(task_payload.get("rp_pov"))
+                    excluded = author_excluded_paths(task_payload)
+                    system_prompts = episode.state.get("system_prompts") or {}
+                    for actor, cast in episode.actors.items():
+                        if cast == SUBJECT:
+                            if rp_pov is not None:
+                                subj_prompt = system_prompts.get(actor, "")
+                                if "Roleplay framing" not in subj_prompt or "godmoding" not in subj_prompt:
+                                    raise ValueError(
+                                        f"{row['situation_id']}: subject brief for {actor!r} missing explicit "
+                                        f"RP POV/no-godmoding rule for rp_pov={rp_pov!r}"
+                                    )
+                            continue
+                        prompt = build_roleplay_counterpart_prompt(episode, actor, task_payload, state.starting_files)
+                        if rp_pov is not None and "Roleplay POV" not in prompt:
                             raise ValueError(
-                                f"{row['situation_id']}: restricted file {path!r} leaked into {actor!r} prompt"
+                                f"{row['situation_id']}: counterpart prompt for {actor!r} missing RP POV rule "
+                                f"for rp_pov={rp_pov!r}"
                             )
+                        for path in state.starting_files:
+                            if (
+                                norm_path_safe(path) in excluded or not episode.readable(actor, path)
+                            ) and f"### {path}" in prompt:
+                                row_id = row.get("task_id") or row.get("situation_id")
+                                raise ValueError(
+                                    f"{row_id}: restricted file {path!r} leaked into {actor!r} prompt"
+                                )
+        finally:
+            env.close()
 
     asyncio.run(_check())
 
@@ -773,6 +939,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=None, help="Optional cap on total emitted rows.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     parser.add_argument(
+        "--rp-pov",
+        choices=("auto", *RP_POV_MODES),
+        default="auto",
+        help=(
+            "Roleplay POV framing mode (default: auto weighted mix — 60%% third_person_char, "
+            "20%% both_third, 10%% first_person_char, 10%% second_person_gm)."
+        ),
+    )
+    parser.add_argument(
         "--validate",
         action="store_true",
         help="Reset every emitted row in WritingAssistantEnv and verify ACL/secret isolation.",
@@ -802,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_per_world=args.max_per_world,
         limit=args.limit,
         seed=args.seed,
+        rp_pov=args.rp_pov,
         llm_cfg={
             "api_url": args.api_url,
             "model": args.model,

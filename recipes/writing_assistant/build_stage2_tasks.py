@@ -361,11 +361,11 @@ def build_stage2_row(
     if not request:
         raise ValueError("Stage-2 proposal request cannot be empty")
 
-    source_situation_id = str(snapshot["situation_id"])
-    source_task_id = str(snapshot.get("source_task_id") or source_situation_id)
+    source_id = str(snapshot.get("task_id") or snapshot["situation_id"])
+    source_task_id = str(snapshot.get("source_task_id") or source_id)
     sig_input = json.dumps(
         {
-            "source_situation_id": source_situation_id,
+            "source_task_id": source_id,
             "kind": kind,
             "request": request,
             "files": sorted(files.keys()),
@@ -373,7 +373,7 @@ def build_stage2_row(
         sort_keys=True,
     ).encode("utf-8")
     short_hash = hashlib.sha256(sig_input).hexdigest()[:8]
-    stage2_situation_id = f"{source_situation_id}__s2_{kind}_{short_hash}"
+    stage2_task_id = f"{source_id}__s2_{kind}_{short_hash}"
 
     payload: dict[str, Any] = {
         "request": request,
@@ -384,7 +384,6 @@ def build_stage2_row(
             "writer": {"cast": "subject", "brief": writer_brief},
         },
         "stage2": {
-            "source_situation_id": source_situation_id,
             "source_task_id": source_task_id,
             "source_kind": str(snapshot.get("source_kind") or ""),
         },
@@ -401,7 +400,7 @@ def build_stage2_row(
             payload["prior_context"] = prior
 
     task = Task(
-        task_id=stage2_situation_id,
+        task_id=stage2_task_id,
         suite="situations",
         kind=kind,
         split=split,
@@ -415,7 +414,7 @@ def build_stage2_row(
         "file_acl": file_acl,
         "kind": kind,
         "world": str(snapshot.get("world") or ""),
-        "situation_id": stage2_situation_id,
+        "task_id": stage2_task_id,
         "split": split,
         "initial_state": str(snapshot.get("initial_state") or "project"),
         "origin": str(snapshot.get("origin") or "generated"),
@@ -433,11 +432,15 @@ async def _validate_rows_async(rows: Sequence[Mapping[str, Any]], require_train_
             trajectory = await env._reset_single_async(row["prompt"], ctx)
             obs = env.observation_view(trajectory.messages)
             if not obs:
-                raise ValueError(f"Row {idx} ({row.get('situation_id')}): empty opening observation")
+                raise ValueError(
+                    f"Row {idx} ({row.get('task_id') or row.get('situation_id')}): empty opening observation"
+                )
             task_payload = json.loads(row["task"]).get("payload", {})
             prior = task_payload.get("prior_context")
             if isinstance(prior, str) and prior.strip() and prior.strip() not in obs[-1].content:
-                raise ValueError(f"Row {idx} ({row.get('situation_id')}): prior_context missing from opening delivery")
+                raise ValueError(
+                    f"Row {idx} ({row.get('task_id') or row.get('situation_id')}): prior_context missing from opening delivery"
+                )
     finally:
         env.close()
 
@@ -495,7 +498,7 @@ async def _build_rows_async(
                 except Exception as exc:
                     logger.warning(
                         "LLM proposal failed for %s (%s); action=%s",
-                        snap.get("situation_id"),
+                        snap.get("task_id") or snap.get("situation_id"),
                         exc,
                         on_llm_error,
                     )

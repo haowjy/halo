@@ -39,14 +39,14 @@ def _make_context(
     kind: str = "advance_scene",
     split: str = "train",
     world: str = "alder-quay",
-    situation_id: str = "alder-quay/dock",
+    task_id: str = "alder-quay/dock",
     files: dict[str, str] | None = None,
     file_acl: dict[str, list[str]] | None = None,
     payload: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     request = (payload or {}).get("request", "Continue the harbor arrival scene.")
     task = Task(
-        situation_id,
+        task_id,
         "situations",
         kind,
         split,
@@ -70,7 +70,7 @@ def _make_context(
         "file_acl": json.dumps(acl_map),
         "kind": kind,
         "world": world,
-        "situation_id": situation_id,
+        "task_id": task_id,
         "split": split,
         "initial_state": "project",
         "origin": "generated",
@@ -155,7 +155,7 @@ def test_snapshot_from_episode_excludes_secrets_bounds_prior_and_preserves_works
     snap = snapshot_from_episode(
         episode,
         world="alder-quay",
-        situation_id="quay/secret-test",
+        task_id="quay/secret-test",
         reward=1.0,
         solved=True,
         completed=True,
@@ -166,7 +166,7 @@ def test_snapshot_from_episode_excludes_secrets_bounds_prior_and_preserves_works
     )
 
     assert snap["world"] == "alder-quay"
-    assert snap["situation_id"] == "quay/secret-test"
+    assert snap["task_id"] == "quay/secret-test"
     assert snap["source_task_id"] == "quay/secret-test"
     assert snap["source_kind"] == "advance_scene"
     assert snap["split"] == "train"
@@ -277,7 +277,7 @@ def test_env_snapshot_export_and_prior_context_roundtrip(tmp_path: Path, monkeyp
     # Continuation intake with prior_context keeps task_prompt validation intact.
     monkeypatch.delenv("WA_SNAPSHOT_DIR", raising=False)
     s2_prompt, s2_ctx = _make_context(
-        situation_id="alder-quay/dock__s2",
+        task_id="alder-quay/dock__s2",
         files=snap["files"],
         payload={
             "request": "Continue after Mara steps onto the quay.",
@@ -303,7 +303,7 @@ def test_build_stage2_tasks_template_validate_and_split_hygiene(tmp_path: Path):
     train_snap = {
         "schema_version": 1,
         "world": "alder-quay",
-        "situation_id": "alder-quay/ch1",
+        "task_id": "alder-quay/ch1",
         "source_task_id": "alder-quay/ch1",
         "source_kind": "build_world",
         "split": "train",
@@ -327,14 +327,14 @@ def test_build_stage2_tasks_template_validate_and_split_hygiene(tmp_path: Path):
     dev_snap = {
         **train_snap,
         "world": "dev-world",
-        "situation_id": "dev-world/dev-ch1",
+        "task_id": "dev-world/dev-ch1",
         "source_task_id": "alder-quay/dev-ch1",
         "source_kind": "advance_scene",
         "split": "dev",
     }
     rejected_snap = {
         **train_snap,
-        "situation_id": "alder-quay/bad-meld",
+        "task_id": "alder-quay/bad-meld",
         "meld_p_ai": 0.92,
     }
     write_snapshot(train_snap, snap_dir)

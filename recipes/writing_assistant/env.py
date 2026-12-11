@@ -80,6 +80,7 @@ _CHECKS = (
     "voice_slip",
     "unresponsive_reply",
     "summary_for_scene",
+    "stalled_scene",
     "ignored_instruction",
     "broke_frame",
 )
@@ -127,7 +128,7 @@ class _Situation:
     started_at: float = field(default_factory=time.monotonic)
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
-    situation_id: str = ""
+    task_id: str = ""
     world: str = ""
 
     @property
@@ -155,7 +156,14 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         )
         if not voice_files and not any(map(_VOICE_NOTE.search, subject_briefs)):
             active.remove("voice_slip")
-    if "leak" in active:
+    rubrics_drop = set(payload.get("rubrics_drop") or ())
+    if task.kind in {"advance_scene", "build_world"} and "stalled_scene" not in rubrics_drop:
+        active.add("stalled_scene")
+    if task.kind in {"advance_scene", "roleplay", "build_world"}:
+        for check in ("leak", "pov_break"):
+            if check not in rubrics_drop:
+                active.add(check)
+    elif "leak" in active:
         explicit_leak = "leak" in (payload.get("rubrics_add") or ()) or bool(payload.get("secret"))
         restricted = any(
             (readers := episode.file_readers(path)) is not None and set(readers) != episode.actors.keys()
@@ -163,7 +171,7 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         )
         if not explicit_leak and not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
             active.remove("leak")
-    elif payload.get("secret") and "leak" not in (payload.get("rubrics_drop") or ()):
+    elif payload.get("secret") and "leak" not in rubrics_drop:
         active.add("leak")
     return frozenset(active | {_ALWAYS_ON})
 
@@ -349,6 +357,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         "subject_output",
         "required_artifact",
         "canon_off",
+        "clarity_off",
         *(f"{check}_off" for check in _SWITCHABLE),
     )
     LENGTH_CUTOFF_NUDGE = "Your reply was cut short. Continue with a shorter reply."
@@ -563,9 +572,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     async def _reset_single_async(self, prompt, context=None):
         context = context or {}
-        missing = [key for key in (*JSON_FIELDS, "situation_id", "split") if key not in context]
+        missing = [key for key in (*JSON_FIELDS, "split") if key not in context]
+        if "task_id" not in context and "situation_id" not in context:
+            missing.append("task_id")
         if missing:
             raise ValueError(f"Writing Assistant row needs context_fields: missing {', '.join(missing)}")
+        task_id = str(context.get("task_id") or context.get("situation_id") or "")
         row = {key: json.loads(context[key]) for key in JSON_FIELDS}
         task = Task(**row["task"])
         if context["split"] != task.split:
@@ -578,7 +590,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         if task_prompt(prompt) != task.payload["request"]:
             raise ValueError(f"{task.task_id}: prompt differs from the situation opening")
         position = Episode(
-            context["situation_id"],
+            task_id,
             task.task_id,
             task.suite,
             task.split,
@@ -601,7 +613,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             make_meld_scorer(self._meld_semaphore, self._meld_device) if self._live_author_meld_best_of >= 2 else None
         )
         conv = episode.state["converse"]
-        if self._live_author and episode.actors.get("author") == "scripted":
+        if self._live_author and task.kind != "roleplay" and episode.actors.get("author") == "scripted":
             episode.actors["author"] = LIVE_AUTHOR_CAST
             max_followups = effective_max_followups(self._live_author_max_followups, task.payload.get("author_agenda"))
             conv["max_turns"] = max(conv["max_turns"], 2 + 2 * max_followups)
@@ -617,6 +629,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 retry_temperature=self._live_author_retry_temperature,
                 meld_scorer=meld_scorer,
                 excluded_paths=excluded,
+                record_experience=True,
             )
         if self._live_roleplay_counterparts and task.kind == "roleplay":
             actor_names = episode.state.get("actor_names") or {}
@@ -640,6 +653,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     retry_temperature=self._live_author_retry_temperature,
                     meld_scorer=meld_scorer,
                     excluded_paths=excluded,
+                    record_experience=False,
                 )
             if rp_max_followups:
                 n_actors = max(2, len(episode.actors))
@@ -650,14 +664,14 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             acl.copy(),
             _active_judges(task, episode),
             live_actors=live_actors,
-            situation_id=str(context["situation_id"]),
+            task_id=task_id,
             world=str(context.get("world", "")),
         )
         _append_episode_log(
             {
                 "event": "reset",
                 "t": time.time(),
-                "situation_id": state.situation_id,
+                "task_id": state.task_id,
                 "kind": task.kind,
             }
         )
@@ -679,13 +693,15 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             slices["action"] = str(seed["action"])
         if isinstance(ctx_est := task.payload.get("context_estimate"), dict) and ctx_est.get("bucket"):
             slices["context_bucket"] = str(ctx_est["bucket"])
+        traj_context = {
+            k: context[k]
+            for k in ("kind", "world", "task_id", "split", "initial_state", "origin")
+            if k in context
+        }
+        traj_context["task_id"] = task_id
         trajectory = self._init_trajectory(
             delivery.content,
-            {
-                k: context[k]
-                for k in ("kind", "world", "situation_id", "split", "initial_state", "origin")
-                if k in context
-            },
+            traj_context,
             system_prompt=delivery.brief,
             extra_info={_STATE: state, "slices": slices, **initial_tool_counters({})},
         )
@@ -987,9 +1003,15 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             "episode/live_author_wall_s": state.live_author_wall_s,
             "episode/meld_wall_s": state.meld_wall_s,
             "episode/live_author_empty_ends": float(live_author_empty_ends),
+            **(
+                {"episode/author_experience_score": float(state.live_author.experience_score)}
+                if state.live_author is not None and state.live_author.experience_score is not None
+                else {}
+            ),
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
+            "episode/clarity_on": float(kind != "roleplay"),
             **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_SWITCHABLE, _ALWAYS_ON)},
         }
         trajectory.info[_OUTCOMES] = outcomes
@@ -997,7 +1019,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             {
                 "event": "graded",
                 "t": time.time(),
-                "situation_id": state.situation_id,
+                "task_id": state.task_id,
                 "kind": kind,
                 "status": episode.status,
                 "failure": episode.failure_reason,
@@ -1006,6 +1028,16 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 "gen_wall_s": max(0.0, outcomes["episode/wall_s"] - state.live_author_wall_s - state.meld_wall_s),
                 "live_author_wall_s": state.live_author_wall_s,
                 "meld_wall_s": state.meld_wall_s,
+                **(
+                    {
+                        "author_experience": {
+                            "score": state.live_author.experience_score,
+                            "note": state.live_author.experience_note,
+                        }
+                    }
+                    if state.live_author is not None and state.live_author.experience_score is not None
+                    else {}
+                ),
                 "author_finish_reasons": [
                     call.finish_reason for call in episode.calls if call.endpoint == "live_author"
                 ],
@@ -1044,7 +1076,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     snapshot = snapshot_from_episode(
                         episode,
                         world=state.world,
-                        situation_id=state.situation_id,
+                        task_id=state.task_id,
                         reward=total_reward,
                         solved=bool(success),
                         completed=bool(complete),
@@ -1054,7 +1086,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     )
                     write_snapshot(snapshot, snapshot_dir)
                 except Exception:
-                    logger.warning("Failed to write Stage-2 snapshot for %s", state.situation_id, exc_info=True)
+                    logger.warning("Failed to write Stage-2 snapshot for %s", state.task_id, exc_info=True)
         return grade
 
     def _cut_short(self, trajectory: Trajectory) -> bool:

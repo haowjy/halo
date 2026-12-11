@@ -39,7 +39,7 @@ def _make_roleplay_ctx(
     payload_overrides: dict | None = None,
     split: str = "train",
     world: str = "harbor-world",
-    situation_id: str = "harbor-world/rp-1",
+    task_id: str = "harbor-world/rp-1",
 ) -> tuple[Task, dict[str, str]]:
     files = files or {
         "kb/shared.md": "The Bell Dock closed at midnight.",
@@ -85,7 +85,7 @@ def _make_roleplay_ctx(
         "deterministic_checks": {"must_not_read": ["kb/sealed.md"]},
         **(payload_overrides or {}),
     }
-    task = Task(situation_id, "situations", "roleplay", split, payload=payload)
+    task = Task(task_id, "situations", "roleplay", split, payload=payload)
     ctx = {
         "task": json.dumps(asdict(task)),
         "files": json.dumps(files),
@@ -93,7 +93,7 @@ def _make_roleplay_ctx(
         "file_acl": json.dumps(file_acl),
         "kind": "roleplay",
         "world": world,
-        "situation_id": situation_id,
+        "task_id": task_id,
         "split": split,
         "initial_state": "project",
         "origin": "generated",
@@ -130,7 +130,7 @@ def test_build_author_system_prompt_with_agenda_and_secret_isolation():
     (episode,) = Situations().setup(task, None, at=position)
 
     prompt = build_author_system_prompt(episode, "author", payload, files)
-    assert "Session plan" in prompt
+    assert "Other things you want to work through" in prompt
     assert "1. Expand the pier confrontation in chapters/ch1.md." in prompt
     assert "2. Rename Red Guild to Amber Compact across chapters/ch1.md and kb/factions.md" in prompt
     assert "3. Tighten the closing dialogue without breaking canon." in prompt
@@ -162,7 +162,7 @@ def test_build_author_system_prompt_with_agenda_and_secret_isolation():
         "file_acl": "{}",
         "kind": "advance_scene",
         "world": "test",
-        "situation_id": "test/agenda",
+        "task_id": "test/agenda",
         "split": "train",
         "initial_state": "project",
         "origin": "generated",
@@ -312,17 +312,17 @@ def test_build_advanced_tasks_template_validate_and_split_hygiene(tmp_path: Path
         file_acl={},
         split="train",
         world="train-world-1",
-        situation_id="train-world-1/base-rp",
+        task_id="train-world-1/base-rp",
     )
     dev_task, dev_ctx = _make_roleplay_ctx(
         split="dev",
         world="dev-world-1",
-        situation_id="dev-world-1/base-rp",
+        task_id="dev-world-1/base-rp",
     )
     leaked_train_task, leaked_train_ctx = _make_roleplay_ctx(
         split="train",
         world="dev-world-1",
-        situation_id="dev-world-1/train-clone",
+        task_id="dev-world-1/train-clone",
     )
 
     train_row = {"prompt": train_task.payload["request"], **train_ctx}

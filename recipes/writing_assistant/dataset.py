@@ -21,7 +21,7 @@ from writing_assistant.suites.situations import ABOUT, Situations
 # nullable keys in every example, so these variable-key objects travel as JSON strings.
 WORKSPACE_FIELDS = ("files", "file_revs", "file_acl")
 JSON_FIELDS = ("task", *WORKSPACE_FIELDS)
-CONTEXT_FIELDS = (*JSON_FIELDS, "kind", "world", "situation_id", "split", "initial_state", "origin")
+CONTEXT_FIELDS = (*JSON_FIELDS, "kind", "world", "task_id", "split", "initial_state", "origin")
 
 
 def reject_private(split: str, paths: set[str]) -> None:
@@ -125,7 +125,7 @@ def export_world(
                 "file_acl": workspace_only(acl),
                 "kind": kind,
                 "world": world,
-                "situation_id": name,
+                "task_id": name,
                 "split": episode.split,
                 "initial_state": provenance.get("initial_state", "project"),
                 "origin": origin,
