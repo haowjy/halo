@@ -253,12 +253,12 @@ def counterpart_agenda_for(
     return normalize_agenda(raw)
 
 
-def effective_max_followups(base_max_followups: int, agenda: Any, *, cap: int = 8) -> int:
-    """Bump max_followups when an agenda is present so multi-goal loops are not cut off mid-plan."""
+def effective_max_followups(base_max_followups: int, agenda: Any, *, cap: int = 3) -> int:
+    """Allow at most `cap` follow-ups when an agenda is present so multi-goal loops fit the rollout budget."""
     items = normalize_agenda(agenda)
     if not items:
         return base_max_followups
-    return max(base_max_followups, min(cap, len(items) + 2))
+    return max(base_max_followups, min(cap, len(items)))
 
 
 def _format_starting_files(

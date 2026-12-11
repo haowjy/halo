@@ -40,7 +40,7 @@ lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(?:original_attention\.)?(q_proj|k_proj|v_proj|o_proj)\.linear'
 
 environment_type: writing_assistant
-max_turns: 28
+max_turns: 18
 environment_kwargs:
   max_observation_chars: 28000
   max_length_cutoff_recoveries: 2
@@ -58,7 +58,7 @@ environment_kwargs:
   counterpart_api_key_env: NEBIUS_API_KEY
   live_author: true
   live_roleplay_counterparts: false
-  live_author_max_followups: 4
+  live_author_max_followups: 2
   live_author_meld_best_of: 2
 
 rewards:
@@ -240,11 +240,11 @@ rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
-rollout_max_tokens: 8192
+rollout_max_tokens: 6144
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
 request_timeout: 1500
-episode_timeout: 2700
+episode_timeout: 3600
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
