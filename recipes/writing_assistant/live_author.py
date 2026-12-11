@@ -164,6 +164,46 @@ _AUTHOR_TOOLS: list[dict[str, Any]] = [
 
 _AUTHOR_TOOL_NAMES: list[str] = [tool["function"]["name"] for tool in _AUTHOR_TOOLS]
 
+_DROP_RESEARCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "drop_research",
+        "description": (
+            "Drop one of your gathered research files into the project folder so your co-writer can read it "
+            "with read_file/grep. You can call drop_research and message in the same turn."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Exact path from your available research drops list.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+
+def normalize_research_drops(raw: Any) -> dict[str, tuple[str, str]]:
+    """Normalize payload['hidden_research_drops'] into {norm_path: (summary, content)}."""
+    if not isinstance(raw, Mapping):
+        return {}
+    drops: dict[str, tuple[str, str]] = {}
+    for raw_path, spec in raw.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        path = norm_path_safe(raw_path)
+        if isinstance(spec, str) and spec.strip():
+            drops[path] = (f"{len(spec)} chars", spec)
+        elif isinstance(spec, Mapping):
+            content = spec.get("content")
+            if isinstance(content, str) and content.strip():
+                summary = str(spec.get("summary") or f"{len(content)} chars").strip()
+                drops[path] = (summary, content)
+    return drops
+
 MeldScorer = Callable[[str], Awaitable[Mapping[str, Any]]]
 
 
@@ -337,6 +377,19 @@ def build_author_system_prompt(
     )
     if files_section:
         sections.append(files_section)
+    drops = normalize_research_drops(task_payload.get("hidden_research_drops"))
+    if drops:
+        drop_lines = "\n".join(
+            f"- `{path}` — {summary} (~{max(1, len(content) // 4)} tok)"
+            for path, (summary, content) in drops.items()
+        )
+        sections.append(
+            "Extra research files you gathered (NOT in the project folder yet). When it fits the conversation, "
+            "call `drop_research(path)` to drop one or more of these into the project folder as if you just "
+            "pulled them, then call `message` to tell your co-writer which file(s) you added and ask what "
+            "to keep vs. cut:\n"
+            f"{drop_lines}"
+        )
     return "\n\n".join(sections)
 
 
@@ -521,6 +574,7 @@ class LiveAuthorSession:
         meld_scorer: MeldScorer | None = None,
         excluded_paths: frozenset[str] = frozenset(),
         record_experience: bool = True,
+        research_drops: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         self._client = client
         self._model = model
@@ -534,6 +588,12 @@ class LiveAuthorSession:
         self._meld_scorer = meld_scorer
         self._excluded_paths = excluded_paths
         self._record_experience = record_experience
+        self._research_drops: dict[str, tuple[str, str]] = dict(research_drops or {})
+        self._dropped_paths: set[str] = set()
+        self._tools: list[dict[str, Any]] = (
+            [*_AUTHOR_TOOLS, _DROP_RESEARCH_TOOL] if self._research_drops else _AUTHOR_TOOLS
+        )
+        self._tool_names: list[str] = [tool["function"]["name"] for tool in self._tools]
         self._messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         self._last_seen_event = 0
         self.turns_sent = 0
@@ -567,7 +627,7 @@ class LiveAuthorSession:
                 response=response,
                 reasoning=reasoning,
                 finish_reason=finish_reason,
-                tools_advertised=list(_AUTHOR_TOOL_NAMES),
+                tools_advertised=list(self._tool_names),
             )
         )
 
@@ -590,7 +650,7 @@ class LiveAuthorSession:
         probe_kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": probe_messages,
-            "tools": _AUTHOR_TOOLS,
+            "tools": self._tools,
             "tool_choice": "none",
             "temperature": 0.2,
             "max_tokens": 512,
@@ -662,7 +722,7 @@ class LiveAuthorSession:
         self._messages.append({"role": "user", "content": user_content})
 
         meld_attempts = 0
-        max_calls = max(2, self._meld_best_of + 2)
+        max_calls = max(2, self._meld_best_of + 2 + len(self._research_drops))
         last_reasoning = ""
         last_finish_reason = ""
         for call_idx in range(max_calls):
@@ -670,7 +730,7 @@ class LiveAuthorSession:
             request_kwargs: dict[str, Any] = {
                 "model": self._model,
                 "messages": self._messages,
-                "tools": _AUTHOR_TOOLS,
+                "tools": self._tools,
                 "tool_choice": "required",
                 "temperature": temp,
                 "max_tokens": self._max_tokens,
@@ -795,6 +855,56 @@ class LiveAuthorSession:
                             "content": '{"ok": true}',
                         }
                     )
+                elif name == "drop_research" and self._research_drops:
+                    raw_path = str(args.get("path") or "").strip()
+                    path = norm_path_safe(raw_path) if raw_path else ""
+                    if path not in self._research_drops:
+                        rejected = True
+                        avail = sorted(set(self._research_drops) - self._dropped_paths)
+                        self._messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": json.dumps(
+                                    {
+                                        "ok": False,
+                                        "error": f"Unknown research path {raw_path!r}. Available: {avail}",
+                                    }
+                                ),
+                            }
+                        )
+                        continue
+                    if path in self._dropped_paths:
+                        self._messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": name,
+                                "content": json.dumps({"ok": True, "already_dropped": True, "path": path}),
+                            }
+                        )
+                        continue
+                    _, content = self._research_drops[path]
+                    episode.files[path] = content
+                    episode.file_revs[path] = episode.file_revs.get(path, 0) + 1
+                    episode.state.setdefault("author_dropped_files", {})[path] = content
+                    self._dropped_paths.add(path)
+                    self._messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": name,
+                            "content": json.dumps(
+                                {
+                                    "ok": True,
+                                    "path": path,
+                                    "chars": len(content),
+                                    "note": "File added to workspace. Now call message to tell your co-writer.",
+                                }
+                            ),
+                        }
+                    )
                 else:
                     rejected = True
                     self._messages.append(
@@ -803,7 +913,10 @@ class LiveAuthorSession:
                             "tool_call_id": tc.id,
                             "name": name,
                             "content": json.dumps(
-                                {"ok": False, "error": f"Unknown tool {name!r}; use message or conversation_end."}
+                                {
+                                    "ok": False,
+                                    "error": f"Unknown tool {name!r}; use {', '.join(self._tool_names)}.",
+                                }
                             ),
                         }
                     )

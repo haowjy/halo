@@ -49,6 +49,7 @@ from recipes.writing_assistant.live_author import (
     counterpart_agenda_for,
     effective_max_followups,
     make_meld_scorer,
+    normalize_research_drops,
 )
 from recipes.writing_assistant.stage2_snapshots import (
     format_prior_context_delivery,
@@ -635,6 +636,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 meld_scorer=meld_scorer,
                 excluded_paths=excluded,
                 record_experience=True,
+                research_drops=normalize_research_drops(task.payload.get("hidden_research_drops")),
             )
         if self._live_roleplay_counterparts and task.kind == "roleplay":
             actor_names = episode.state.get("actor_names") or {}
@@ -840,6 +842,9 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     return None
                 finally:
                     state.live_author_wall_s += time.monotonic() - t0
+                    if dropped := episode.state.get("author_dropped_files"):
+                        for d_path, d_text in dropped.items():
+                            state.starting_files.setdefault(d_path, d_text)
                 continue
             session = self._counterpart.open(episode, actor, _COUNTERPART)
             await self._counterpart.turn(session, text)
