@@ -406,7 +406,6 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
     urls = async_config.get_server_urls()
     timeout = async_config.rollout_connection_timeout
     dist_init = torch.distributed.is_available() and torch.distributed.is_initialized()
-    is_rank0 = (not dist_init) or torch.distributed.get_rank() == 0
 
     def _post_all(path: str, json_body: dict[str, object] | None = None) -> None:
         def _one(url: str) -> None:
@@ -433,27 +432,27 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
             res_gb = torch.cuda.memory_reserved(orig_device) / (1024**3)
         logger.info("Preflight offloaded trainer model: cuda allocated=%.2f GiB reserved=%.2f GiB", alloc_gb, res_gb)
     if dist_init:
-        torch.distributed.barrier()
+        barrier()
     woke = False
     try:
-        if is_rank0:
-            _post_all("/wake")
-        if dist_init:
-            torch.distributed.barrier()
+        rank0_verdict(lambda: _post_all("/wake"), "Preflight colocated rollout server POST /wake")
         woke = True
         yield
     finally:
         if dist_init:
-            torch.distributed.barrier()
-        slept = True
-        if woke and is_rank0:
-            try:
-                _post_all("/sleep", {"level": 1})
-            except Exception as exc:
-                logger.warning("Failed to re-sleep colocated rollout server(s) after preflight: %s", exc)
-                slept = False
-        if dist_init:
-            torch.distributed.barrier()
+            barrier()
+        if woke:
+            def _try_sleep() -> bool:
+                try:
+                    _post_all("/sleep", {"level": 1})
+                    return True
+                except Exception as exc:
+                    logger.warning("Failed to re-sleep colocated rollout server(s) after preflight: %s", exc)
+                    return False
+
+            slept = rank0_verdict(_try_sleep, "Preflight colocated rollout server POST /sleep")
+        else:
+            slept = True
         if slept:
             model.to(orig_device)
 
