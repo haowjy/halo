@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import torch
 import torch.distributed.nn.functional as dist_nn
 
@@ -74,5 +76,6 @@ class LeftPaddingGuard:
 
     def __call__(self, features):
         batch = self.collator(features)
-        reject_left_padding(batch.get("attention_mask"))
+        if isinstance(batch, Mapping):
+            reject_left_padding(batch.get("attention_mask"))
         return batch
