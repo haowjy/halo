@@ -1046,6 +1046,8 @@ async def _run_episode(
     ep_seed: int,
 ) -> dict[str, Any]:
     ctx = {k: row[k] for k in CONTEXT_FIELDS if k in row}
+    if "task_id" not in ctx and "situation_id" in row:
+        ctx["task_id"] = row["situation_id"]
     bound_ctx, effort = _bind_eval_effort(env, row["prompt"], ctx, rollout)
     turn_observations: list[list[dict[str, Any]]] = []
     turns_usage: list[dict[str, Any]] = []
