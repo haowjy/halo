@@ -988,8 +988,14 @@ class RolloutServer:
                     self._batch_ready.notify_all()
 
     def _validate_prompt(self, ids: list[int]) -> None:
-        if not ids or len(ids) > self.settings.max_model_len:
+        if not ids:
             raise HTTPException(400, f"Prompt must contain 1 to {self.settings.max_model_len} tokens.")
+        if len(ids) > self.settings.max_model_len:
+            raise HTTPException(
+                400,
+                f"Prompt length ({len(ids)}) exceeds the maximum model length ({self.settings.max_model_len}); "
+                f"must contain 1 to {self.settings.max_model_len} tokens.",
+            )
         if any(not 0 <= token < self._vocab_size for token in ids):
             raise HTTPException(400, f"Prompt token IDs must be in [0, {self._vocab_size}).")
 

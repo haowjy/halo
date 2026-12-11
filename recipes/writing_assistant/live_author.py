@@ -147,7 +147,7 @@ _AUTHOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "conversation_end",
-            "description": "End the session once your request is satisfied or you have what you need.",
+            "description": "End the conversation once you have what you need and the chat reaches a natural pause.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -573,7 +573,7 @@ class LiveAuthorSession:
 
     async def _record_experience_rating(self, episode: Episode) -> None:
         """Ask the author post-conversation (on cached prefix) to rate collaboration 1-5; non-fatal shadow signal."""
-        if not self._record_experience or self._experience_recorded or self.actor != "author":
+        if not self._record_experience or self._experience_recorded:
             return
         self._experience_recorded = True
         probe_messages = [
@@ -587,37 +587,62 @@ class LiveAuthorSession:
                 ),
             },
         ]
+        probe_kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": probe_messages,
+            "tools": _AUTHOR_TOOLS,
+            "tool_choice": "none",
+            "temperature": 0.2,
+            "max_tokens": 512,
+            "timeout": 30.0,
+        }
+        if self._reasoning_effort:
+            probe_kwargs["reasoning_effort"] = self._reasoning_effort
         try:
-            resp = await chat_completion(
-                self._client,
-                self._model,
-                probe_messages,
-                temperature=0.2,
-                max_tokens=256,
-                reasoning_effort=self._reasoning_effort,
-            )
+            resp = await chat_completion(self._client, **probe_kwargs)
             raw = (resp.choices[0].message.content or "").strip()
             start, end = raw.find("{"), raw.rfind("}")
             if start == -1 or end <= start:
+                logger.warning("Author experience rating returned non-JSON for %s: %r", episode.ep_id, raw[:200])
                 return
             data = json.loads(raw[start : end + 1])
             score = float(data["score"])
             if not 1.0 <= score <= 5.0:
+                logger.warning("Author experience rating out of range for %s: %r", episode.ep_id, score)
                 return
             note = str(data.get("note") or "").strip()[:300]
             self.experience_score = score
             self.experience_note = note
             episode.state["author_experience"] = {"score": score, "note": note}
         except Exception:
+            logger.warning("Failed to record author experience rating for %s", episode.ep_id, exc_info=True)
             return
+
+    async def _end_conversation(
+        self,
+        episode: Episode,
+        *,
+        at_event: int,
+        response: str = "",
+        reasoning: str = "",
+        finish_reason: str = "",
+    ) -> str:
+        episode.state["converse"]["ended"] = self.actor
+        self._record_call(
+            episode,
+            at_event=at_event,
+            response=response,
+            reasoning=reasoning,
+            finish_reason=finish_reason,
+        )
+        await self._record_experience_rating(episode)
+        return response
 
     async def reply(self, episode: Episode, writer_text: str) -> str:
         """Produce the author's next line (or end the conversation) given the writer's reply and updated files."""
         at_event = len(episode.events)
         if self.turns_sent >= self._max_followups:
-            episode.state["converse"]["ended"] = self.actor
-            self._record_call(episode, at_event=at_event, response="", finish_reason="max_followups")
-            return ""
+            return await self._end_conversation(episode, at_event=at_event, finish_reason="max_followups")
 
         updated = _format_updated_files(
             episode,
@@ -632,10 +657,7 @@ class LiveAuthorSession:
         if updated:
             parts.append(updated)
         if self.turns_sent + 1 >= self._max_followups:
-            parts.append(
-                "[Note: This is your final follow-up turn. Call conversation_end if your request is satisfied, "
-                "or send one brief closing note.]"
-            )
+            parts.append("[Note: Wrap up naturally on this turn or call conversation_end if you have what you need.]")
         user_content = "\n\n".join(parts) or "(The co-writer finished their turn without a text reply.)"
         self._messages.append({"role": "user", "content": user_content})
 
@@ -665,15 +687,12 @@ class LiveAuthorSession:
                 text = (msg.content or "").strip()
                 self._messages.append({"role": "assistant", "content": text})
                 if not text:
-                    episode.state["converse"]["ended"] = self.actor
-                    self._record_call(
+                    return await self._end_conversation(
                         episode,
                         at_event=at_event,
-                        response="",
                         reasoning=last_reasoning,
                         finish_reason=last_finish_reason,
                     )
-                    return ""
                 self.turns_sent += 1
                 self._record_call(
                     episode,
@@ -793,15 +812,13 @@ class LiveAuthorSession:
                 final_text = sent_text or ""
                 if final_text:
                     self.turns_sent += 1
-                self._record_call(
+                return await self._end_conversation(
                     episode,
                     at_event=at_event,
                     response=final_text,
                     reasoning=last_reasoning,
                     finish_reason=last_finish_reason,
                 )
-                await self._record_experience_rating(episode)
-                return final_text
             if sent_text is not None and not rejected:
                 self.turns_sent += 1
                 self._record_call(
@@ -813,15 +830,12 @@ class LiveAuthorSession:
                 )
                 return sent_text
 
-        episode.state["converse"]["ended"] = self.actor
-        self._record_call(
+        return await self._end_conversation(
             episode,
             at_event=at_event,
-            response="",
             reasoning=last_reasoning,
             finish_reason=last_finish_reason,
         )
-        return ""
 
 
 def make_meld_scorer(semaphore: asyncio.Semaphore, device: str) -> MeldScorer:

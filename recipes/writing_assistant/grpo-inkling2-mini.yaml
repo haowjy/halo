@@ -33,10 +33,6 @@ environment_kwargs:
       reasoning_price: 0.01
   # Auto-compaction disabled at 16k context (reserve only makes sense at 128k–200k+; Jimmy Dec 10).
   compaction_context_window: 0
-  compaction_reserve_tokens: 0
-  compaction_keep_recent_tokens: 8192
-  compaction_reply_budget: 4096
-  compaction_mode: policy
   # Small capped CPU MELD (odeveloper/meld, MIT) hinge penalty on creative prose tasks
   # (<= 0.08, capped at logit <= 0 / p_ai <= 0.5, gated on clean completion; ~7-8s/ep on CPU).
   meld_weight: 0.08
@@ -144,6 +140,9 @@ rewards:
       - name: summary_for_scene
         description: "Where a scene was asked for, the text summarises or lists events instead of showing them happen."
         unless: summary_for_scene_off
+      - name: stalled_scene
+        description: "A requested fiction scene spins its wheels: it ends without a meaningful shift in tension, power, decision, revelation, or hook."
+        unless: stalled_scene_off
       - name: ignored_instruction
         description: "The text does something the request or brief said not to do, or the opposite of what it asked."
         weight: 2
@@ -161,6 +160,7 @@ rewards:
     view: final
     weight: -0.25
     on_error: neutral
+    unless: clarity_off
     max_concurrency: 4
     request_timeout: 90
     reasoning_effort: low
@@ -207,7 +207,8 @@ rewards:
           but never mark a question no solely because [subject] broke an arbitrary formatting
           rule (such as "dialogue only, no stage directions") that only appears in hidden
           reference_notes, omitted an unrequested filename citation, or because of scripted
-          NPCs' missing lines or speaker-tag bugs.
+          NPCs' missing lines or speaker-tag bugs. A question about something the author or
+          another character never raised or did counts as yes; never grade non-subject behaviour.
           Score 1 if any answer is no, otherwise 0.
 
 dataset:
@@ -220,7 +221,7 @@ rollout_server_url: http://localhost:8000
 rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
-rollout_max_episode_tokens: 49152
+rollout_max_episode_tokens: 20480
 rollout_max_tokens: 6144
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).

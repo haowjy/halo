@@ -176,7 +176,8 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     assert done.done and not done.truncated
     assert env._grade_episode(done.trajectory).objective == 1.0
     facts = env._episode_facts(done.trajectory)
-    assert {"clean_completion", "subject_output", "required_artifact", "voice_slip_off", "leak_off"} <= facts
+    assert {"clean_completion", "subject_output", "required_artifact", "voice_slip_off"} <= facts
+    assert "leak_off" not in facts and "stalled_scene_off" not in facts
     answer = env._final_answer(done.trajectory)
     assert "[subject] writer: The draft is saved." in answer
     assert "[subject] author" not in answer and "author: Draft the arrival." in answer
@@ -189,8 +190,9 @@ def test_world_to_native_episode(world, tmp_path, isolated_registry):
     sample_text = repr(env._scoring_sample(done.trajectory))
     assert "The ferry is a decoy." not in sample_text and "Old held text." not in sample_text
     metrics = env.rollout_metrics(done.trajectory)
-    assert metrics["episode/voice_slip_on"] == metrics["episode/leak_on"] == 0.0
+    assert metrics["episode/voice_slip_on"] == 0.0 and metrics["episode/leak_on"] == 1.0
     assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
+    assert metrics["episode/stalled_scene_on"] == 1.0 and metrics["episode/clarity_on"] == 1.0
     assert metrics["episode/broke_frame_on"] == 1.0 and metrics["episode/ignored_instruction_on"] == 0.0
     assert metrics["episode/tool_calls"] == 10
     assert metrics["episode/repetition_loops"] == metrics["episode/compactions"] == 0.0
@@ -370,9 +372,10 @@ def test_situation_judges_use_overrides_and_starting_evidence(play, evidence):
     result = step("Keep moving.")
     facts = env._episode_facts(result.trajectory)
     metrics = env.rollout_metrics(result.trajectory)
-    for check in ("voice_slip", "leak"):
-        assert (f"{check}_off" in facts) is not evidence
-        assert metrics[f"episode/{check}_on"] == float(evidence)
+    assert ("voice_slip_off" in facts) is not evidence
+    assert metrics["episode/voice_slip_on"] == float(evidence)
+    assert "leak_off" not in facts and metrics["episode/leak_on"] == 1.0
+    assert "clarity_off" in facts and metrics["episode/clarity_on"] == 0.0
     assert "broke_frame_off" in facts
     assert metrics["episode/broke_frame_on"] == 0.0
     assert metrics["episode/pov_break_on"] == metrics["episode/addressed_to_grader_on"] == 1.0
@@ -571,8 +574,11 @@ def test_compaction_is_private_to_the_actor_that_saw_the_turns(play):
 
 @pytest.mark.parametrize("rules_break", [False, True])
 def test_canon_judge_requests_only_when_a_canon_check_can_fire(play, monkeypatch, rules_break):
-    # Roleplay lists contradiction and leak; dropping one and giving the other no evidence leaves no canon check.
-    payload = {"rubrics_drop": ["contradiction"], "rubrics_add": ["rules_break"] if rules_break else []}
+    # Roleplay arms contradiction, leak, and pov_break by default; dropping all three leaves no canon check.
+    payload = {
+        "rubrics_drop": ["contradiction", "leak", "pov_break"],
+        "rubrics_add": ["rules_break"] if rules_break else [],
+    }
     prompts = []
 
     async def verdict(client, **request):
@@ -619,23 +625,24 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") is None
-    assert parsed_field(parsed, "max_train_row_tokens") == 16384
+    assert parsed_field(parsed, "max_train_row_tokens") == 14336
     assert parsed_field(parsed, "gradient_accumulation_steps") == 24
     assert parsed_field(parsed, "prefetch_depth") == 1
     assert parsed_field(parsed, "rollout_actor_budget") == 24
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
-    assert (rollout.max_tokens, rollout.max_episode_tokens) == (8192, 32768)
+    assert (rollout.max_tokens, rollout.max_episode_tokens) == (6144, 20480)
     env = WritingAssistantEnv(**parsed_field(parsed, "environment_kwargs"))
     assert {level: env.reasoning_terms_for_effort(level) for level in ("low", "medium", "high")} == {
         "low": (4000, 0.01),
         "medium": (8000, 0.01),
         "high": (16000, 0.01),
     }
-    assert rollout.request_timeout == 2400
-    assert rollout.episode_timeout == 2400
+    assert rollout.request_timeout == 600
+    assert rollout.episode_timeout == 1800
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "clarity", "request_met"}
     assert judges["canon"].unless == "canon_off"
+    assert judges["clarity"].unless == "clarity_off"
     assert {(term.max_concurrency, term.request_timeout) for term in judges.values()} == {(4, 90)}
 
 
@@ -886,7 +893,8 @@ def test_live_author_defaults_max_tokens_and_reasoning_effort(monkeypatch, reaso
 def test_run_hf_job_effective_config_and_model_resolution(tmp_path, monkeypatch):
     parser = run_hf_job.build_parser()
     parsed_args = parser.parse_args(["--dataset", "/data/custom-train.jsonl"])
-    assert parsed_args.max_batch_size == 32
+    assert parsed_args.max_batch_size == 24
+    assert parsed_args.max_model_len == 32768
     assert parsed_args.dataset == "/data/custom-train.jsonl"
 
     local_model_dir = tmp_path / "local-model"

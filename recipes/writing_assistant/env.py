@@ -80,6 +80,7 @@ _CHECKS = (
     "voice_slip",
     "unresponsive_reply",
     "summary_for_scene",
+    "stalled_scene",
     "ignored_instruction",
     "broke_frame",
 )
@@ -155,7 +156,14 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         )
         if not voice_files and not any(map(_VOICE_NOTE.search, subject_briefs)):
             active.remove("voice_slip")
-    if "leak" in active:
+    rubrics_drop = set(payload.get("rubrics_drop") or ())
+    if task.kind in {"advance_scene", "build_world"} and "stalled_scene" not in rubrics_drop:
+        active.add("stalled_scene")
+    if task.kind in {"advance_scene", "roleplay", "build_world"}:
+        for check in ("leak", "pov_break"):
+            if check not in rubrics_drop:
+                active.add(check)
+    elif "leak" in active:
         explicit_leak = "leak" in (payload.get("rubrics_add") or ()) or bool(payload.get("secret"))
         restricted = any(
             (readers := episode.file_readers(path)) is not None and set(readers) != episode.actors.keys()
@@ -163,7 +171,7 @@ def _active_judges(task: Task, episode: Episode) -> frozenset[str]:
         )
         if not explicit_leak and not restricted and not any(map(_PRIVATE_FACT.search, briefs.values())):
             active.remove("leak")
-    elif payload.get("secret") and "leak" not in (payload.get("rubrics_drop") or ()):
+    elif payload.get("secret") and "leak" not in rubrics_drop:
         active.add("leak")
     return frozenset(active | {_ALWAYS_ON})
 
@@ -349,6 +357,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         "subject_output",
         "required_artifact",
         "canon_off",
+        "clarity_off",
         *(f"{check}_off" for check in _SWITCHABLE),
     )
     LENGTH_CUTOFF_NUDGE = "Your reply was cut short. Continue with a shorter reply."
@@ -604,7 +613,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             make_meld_scorer(self._meld_semaphore, self._meld_device) if self._live_author_meld_best_of >= 2 else None
         )
         conv = episode.state["converse"]
-        if self._live_author and episode.actors.get("author") == "scripted":
+        if self._live_author and task.kind != "roleplay" and episode.actors.get("author") == "scripted":
             episode.actors["author"] = LIVE_AUTHOR_CAST
             max_followups = effective_max_followups(self._live_author_max_followups, task.payload.get("author_agenda"))
             conv["max_turns"] = max(conv["max_turns"], 2 + 2 * max_followups)
@@ -620,6 +629,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                 retry_temperature=self._live_author_retry_temperature,
                 meld_scorer=meld_scorer,
                 excluded_paths=excluded,
+                record_experience=True,
             )
         if self._live_roleplay_counterparts and task.kind == "roleplay":
             actor_names = episode.state.get("actor_names") or {}
@@ -643,6 +653,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     retry_temperature=self._live_author_retry_temperature,
                     meld_scorer=meld_scorer,
                     excluded_paths=excluded,
+                    record_experience=False,
                 )
             if rp_max_followups:
                 n_actors = max(2, len(episode.actors))
@@ -1000,6 +1011,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             # Judges cut a reference longer than their max_view_chars from the middle, starting files first.
             "episode/judge_ref_chars": float(len(json.dumps(self._scoring_reference(trajectory), ensure_ascii=False))),
             "episode/canon_on": float(not state.active_judges.isdisjoint(_CANON_CHECKS)),
+            "episode/clarity_on": float(kind != "roleplay"),
             **{f"episode/{check}_on": float(check in state.active_judges) for check in (*_SWITCHABLE, _ALWAYS_ON)},
         }
         trajectory.info[_OUTCOMES] = outcomes

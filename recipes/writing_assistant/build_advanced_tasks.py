@@ -262,10 +262,6 @@ def _base_guards(row: Mapping[str, Any]) -> tuple[dict[str, Any], frozenset[str]
     return guards, author_excluded_paths(base_payload)
 
 
-def _world_slug(world: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_-]+", "-", world).strip("-") or "world"
-
-
 def build_author_loop_row(base_row: Mapping[str, Any], *, index: int, rng: random.Random) -> dict[str, Any]:
     """Build a multi-goal long-running authorial loop Halo JSONL row from a base row."""
     row = _unpack_row(base_row)
@@ -852,40 +848,43 @@ def validate_rows(rows: Sequence[Mapping[str, Any]], *, require_train_split: boo
 
     async def _check() -> None:
         env = WritingAssistantEnv(require_train_split=require_train_split)
-        for row in rows:
-            ctx = {key: row[key] for key in CONTEXT_FIELDS if key in row}
-            traj = await env._reset_single_async(row["prompt"], ctx)
-            state = traj.info[_STATE]
-            episode = state.episode
-            if row["kind"] == "roleplay":
-                task_payload = episode.state["task"]["payload"]
-                rp_pov = normalize_rp_pov(task_payload.get("rp_pov"))
-                excluded = author_excluded_paths(task_payload)
-                system_prompts = episode.state.get("system_prompts") or {}
-                for actor, cast in episode.actors.items():
-                    if cast == SUBJECT:
-                        if rp_pov is not None:
-                            subj_prompt = system_prompts.get(actor, "")
-                            if "Roleplay framing" not in subj_prompt or "godmoding" not in subj_prompt:
-                                raise ValueError(
-                                    f"{row['situation_id']}: subject brief for {actor!r} missing explicit "
-                                    f"RP POV/no-godmoding rule for rp_pov={rp_pov!r}"
-                                )
-                        continue
-                    prompt = build_roleplay_counterpart_prompt(episode, actor, task_payload, state.starting_files)
-                    if rp_pov is not None and "Roleplay POV" not in prompt:
-                        raise ValueError(
-                            f"{row['situation_id']}: counterpart prompt for {actor!r} missing RP POV rule "
-                            f"for rp_pov={rp_pov!r}"
-                        )
-                    for path in state.starting_files:
-                        if (
-                            norm_path_safe(path) in excluded or not episode.readable(actor, path)
-                        ) and f"### {path}" in prompt:
-                            row_id = row.get("task_id") or row.get("situation_id")
+        try:
+            for row in rows:
+                ctx = {key: row[key] for key in CONTEXT_FIELDS if key in row}
+                traj = await env._reset_single_async(row["prompt"], ctx)
+                state = traj.info[_STATE]
+                episode = state.episode
+                if row["kind"] == "roleplay":
+                    task_payload = episode.state["task"]["payload"]
+                    rp_pov = normalize_rp_pov(task_payload.get("rp_pov"))
+                    excluded = author_excluded_paths(task_payload)
+                    system_prompts = episode.state.get("system_prompts") or {}
+                    for actor, cast in episode.actors.items():
+                        if cast == SUBJECT:
+                            if rp_pov is not None:
+                                subj_prompt = system_prompts.get(actor, "")
+                                if "Roleplay framing" not in subj_prompt or "godmoding" not in subj_prompt:
+                                    raise ValueError(
+                                        f"{row['situation_id']}: subject brief for {actor!r} missing explicit "
+                                        f"RP POV/no-godmoding rule for rp_pov={rp_pov!r}"
+                                    )
+                            continue
+                        prompt = build_roleplay_counterpart_prompt(episode, actor, task_payload, state.starting_files)
+                        if rp_pov is not None and "Roleplay POV" not in prompt:
                             raise ValueError(
-                                f"{row_id}: restricted file {path!r} leaked into {actor!r} prompt"
+                                f"{row['situation_id']}: counterpart prompt for {actor!r} missing RP POV rule "
+                                f"for rp_pov={rp_pov!r}"
                             )
+                        for path in state.starting_files:
+                            if (
+                                norm_path_safe(path) in excluded or not episode.readable(actor, path)
+                            ) and f"### {path}" in prompt:
+                                row_id = row.get("task_id") or row.get("situation_id")
+                                raise ValueError(
+                                    f"{row_id}: restricted file {path!r} leaked into {actor!r} prompt"
+                                )
+        finally:
+            env.close()
 
     asyncio.run(_check())
 
