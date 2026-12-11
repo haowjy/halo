@@ -717,8 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-model-len",
         type=int,
-        default=32768,
-        help="Static KV cache / max sequence length forwarded to the rollout server (default: 32768).",
+        default=49152,
+        help="Static KV cache / max sequence length forwarded to the rollout server (default: 49152).",
     )
     parser.add_argument("--nccl-timeout-minutes", type=int, default=105)
     parser.add_argument("--health-timeout-s", type=float, default=DEFAULT_HEALTH_TIMEOUT_S)

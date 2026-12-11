@@ -219,7 +219,7 @@ rollout_server_url: http://localhost:8000
 rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
-rollout_max_episode_tokens: 32768
+rollout_max_episode_tokens: 49152
 rollout_max_tokens: 6144
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
