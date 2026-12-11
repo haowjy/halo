@@ -40,7 +40,7 @@ lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(?:original_attention\.)?(q_proj|k_proj|v_proj|o_proj)\.linear'
 
 environment_type: writing_assistant
-max_turns: 26
+max_turns: 34
 environment_kwargs:
   max_observation_chars: 28000
   max_length_cutoff_recoveries: 1
@@ -243,11 +243,11 @@ rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
-rollout_max_tokens: 16384
+rollout_max_tokens: 12288
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=150 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 3600
-episode_timeout: 7200
+request_timeout: 2400
+episode_timeout: 5400
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
@@ -263,14 +263,16 @@ loss_type: dapo
 beta: 0.02
 scale_rewards: batch
 drop_degenerate_groups: true
+mask_truncated_completions: true
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
 per_device_train_batch_size: 1
 # Four groups (16 rollouts/round) across 1 DP group (EP=2, CP=2): balances 32k-48k rollout latency and KV budget.
 gradient_accumulation_steps: 16
 # Leave packed_microbatch_tokens unset: CP GRPO requires unpacked chunked sampled-token scoring.
-max_train_row_tokens: 32768
-learning_rate: 5.0e-6
+# 32768 hit 137.2/139.8 GiB OOM by 648 MiB on GPU 1 in v5; 28672 keeps ~18-20 GiB headroom (~120 GiB/GPU).
+max_train_row_tokens: 28672
+learning_rate: 8.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:

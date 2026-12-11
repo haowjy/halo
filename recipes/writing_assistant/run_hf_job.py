@@ -664,12 +664,19 @@ def run_job(args: argparse.Namespace) -> int:
         for gpu_id, s_url, s_log, proc in server_procs:
             _wait_for_health(f"{s_url}/health", proc, s_log, timeout_s=args.health_timeout_s)
         if colocated_sleep:
-            for gpu_id, s_url, _s_log, _proc in server_procs:
+            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+            def _sleep_one(entry: tuple[str, str, Path, subprocess.Popen[Any]]) -> None:
+                gpu_id, s_url, _s_log, _proc = entry
                 print(  # noqa: T201
                     f"[run_hf_job] Sleeping colocated rollout server on GPU {gpu_id} before starting trainer ({s_url}/sleep)",
                     flush=True,
                 )
                 _post_json(f"{s_url}/sleep", {"level": 1}, timeout_s=120.0)
+
+            with ThreadPoolExecutor(max_workers=max(1, len(server_procs))) as pool:
+                for fut in [pool.submit(_sleep_one, sp) for sp in server_procs]:
+                    fut.result()
 
         print(f"[run_hf_job] Starting trainer on GPU {trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
         with trainer_log_path.open("ab") as trainer_log_handle:
@@ -702,11 +709,13 @@ def run_job(args: argparse.Namespace) -> int:
                     rc = 1
                     break
                 if telemetry.watchdog_triggered.is_set():
-                    first_log = server_procs[0][2] if server_procs else log_dir / "rollout_server.log"
+                    srv_tails = "\n".join(
+                        f"--- rollout server GPU {g} log tail ---\n{_tail_file(lp)}"
+                        for g, _u, lp, _p in server_procs
+                    )
                     print(  # noqa: T201
                         "[run_hf_job] Hang watchdog firing — dumping log tails before termination.\n"
-                        f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}\n"
-                        f"--- rollout server log tail ---\n{_tail_file(first_log)}",
+                        f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}\n{srv_tails}",
                         flush=True,
                     )
                     _terminate_process(trainer_proc, "trainer")

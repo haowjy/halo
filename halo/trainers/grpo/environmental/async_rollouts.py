@@ -198,32 +198,42 @@ class AsyncRolloutMixin:
         urls = self.async_config.get_server_urls()
         timeout = self.async_config.rollout_connection_timeout
 
+        def send_one(url: str) -> None:
+            target = f"{url.rstrip('/')}{endpoint}"
+            last_exc: Exception | None = None
+            for attempt, delay_s in enumerate((0.0, 2.0, 5.0), start=1):
+                if delay_s:
+                    time.sleep(delay_s)
+                try:
+                    kwargs: dict[str, Any] = {"timeout": timeout}
+                    if payload is not None:
+                        kwargs["json"] = payload
+                    resp = requests.post(target, **kwargs)
+                    resp.raise_for_status()
+                    last_exc = None
+                    break
+                except requests.exceptions.HTTPError as exc:
+                    status = exc.response.status_code if exc.response is not None else "?"
+                    body = exc.response.text[:500] if exc.response is not None else ""
+                    raise RuntimeError(f"Rollout server {target} returned HTTP {status}: {body}") from exc
+                except requests.exceptions.RequestException as exc:
+                    last_exc = exc
+                    logger.warning(
+                        f"Colocated rollout server POST {endpoint} attempt {attempt}/3 failed: {exc}"
+                    )
+            if last_exc is not None:
+                raise RuntimeError(f"Rollout server {target} request failed: {last_exc}") from last_exc
+
         def send_all() -> None:
-            for url in urls:
-                target = f"{url.rstrip('/')}{endpoint}"
-                last_exc: Exception | None = None
-                for attempt, delay_s in enumerate((0.0, 2.0, 5.0), start=1):
-                    if delay_s:
-                        time.sleep(delay_s)
-                    try:
-                        kwargs: dict[str, Any] = {"timeout": timeout}
-                        if payload is not None:
-                            kwargs["json"] = payload
-                        resp = requests.post(target, **kwargs)
-                        resp.raise_for_status()
-                        last_exc = None
-                        break
-                    except requests.exceptions.HTTPError as exc:
-                        status = exc.response.status_code if exc.response is not None else "?"
-                        body = exc.response.text[:500] if exc.response is not None else ""
-                        raise RuntimeError(f"Rollout server {target} returned HTTP {status}: {body}") from exc
-                    except requests.exceptions.RequestException as exc:
-                        last_exc = exc
-                        logger.warning(
-                            f"Colocated rollout server POST {endpoint} attempt {attempt}/3 failed: {exc}"
-                        )
-                if last_exc is not None:
-                    raise RuntimeError(f"Rollout server {target} request failed: {last_exc}") from last_exc
+            if len(urls) <= 1:
+                for url in urls:
+                    send_one(url)
+                return
+            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+            with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+                for fut in [pool.submit(send_one, u) for u in urls]:
+                    fut.result()
 
         rank0_verdict(send_all, f"Colocated rollout server POST {endpoint}")
 

@@ -399,10 +399,31 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
     if not (async_config.colocated_rollout_sleep and async_config.rollout_backend == TRANSFORMERS_BACKEND):
         yield
         return
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
     first_param = next(model.parameters(), None)
     orig_device = first_param.device if first_param is not None else torch.device("cpu")
     urls = async_config.get_server_urls()
     timeout = async_config.rollout_connection_timeout
+    dist_init = torch.distributed.is_available() and torch.distributed.is_initialized()
+    is_rank0 = (not dist_init) or torch.distributed.get_rank() == 0
+
+    def _post_all(path: str, json_body: dict[str, Any] | None = None) -> None:
+        def _one(url: str) -> None:
+            kwargs: dict[str, Any] = {"timeout": timeout}
+            if json_body is not None:
+                kwargs["json"] = json_body
+            resp = requests.post(f"{url.rstrip('/')}{path}", **kwargs)
+            resp.raise_for_status()
+
+        if len(urls) <= 1:
+            for u in urls:
+                _one(u)
+            return
+        with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+            for fut in [pool.submit(_one, u) for u in urls]:
+                fut.result()
+
     model.to("cpu")
     if orig_device.type == "cuda":
         gc.collect()
@@ -411,23 +432,28 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
             alloc_gb = torch.cuda.memory_allocated(orig_device) / (1024**3)
             res_gb = torch.cuda.memory_reserved(orig_device) / (1024**3)
         logger.info("Preflight offloaded trainer model: cuda allocated=%.2f GiB reserved=%.2f GiB", alloc_gb, res_gb)
+    if dist_init:
+        torch.distributed.barrier()
     woke = False
     try:
-        for url in urls:
-            resp = requests.post(f"{url.rstrip('/')}/wake", timeout=timeout)
-            resp.raise_for_status()
+        if is_rank0:
+            _post_all("/wake")
+        if dist_init:
+            torch.distributed.barrier()
         woke = True
         yield
     finally:
+        if dist_init:
+            torch.distributed.barrier()
         slept = True
-        if woke:
-            for url in urls:
-                try:
-                    resp = requests.post(f"{url.rstrip('/')}/sleep", json={"level": 1}, timeout=timeout)
-                    resp.raise_for_status()
-                except Exception as exc:
-                    logger.warning("Failed to re-sleep colocated rollout server %s after preflight: %s", url, exc)
-                    slept = False
+        if woke and is_rank0:
+            try:
+                _post_all("/sleep", {"level": 1})
+            except Exception as exc:
+                logger.warning("Failed to re-sleep colocated rollout server(s) after preflight: %s", exc)
+                slept = False
+        if dist_init:
+            torch.distributed.barrier()
         if slept:
             model.to(orig_device)
 
