@@ -45,7 +45,7 @@ environment_kwargs:
   max_observation_chars: 28000
   max_length_cutoff_recoveries: 1
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
-  reasoning_effort: medium  # Unpriced medium effort: free drafting in <reasoning> without `high` infinite 8k+ cutoff loops.
+  reasoning_effort: random  # Uniform draw across low/medium/high (unpriced free drafting; 16384 turn cap lets high finish in 1 shot).
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
   # Capped CPU MELD (odeveloper/meld, MIT) hinge penalty on subject-written creative prose
@@ -240,11 +240,11 @@ rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
-rollout_max_tokens: 8192
+rollout_max_tokens: 16384
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 1500
-episode_timeout: 3600
+request_timeout: 2700
+episode_timeout: 4500
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
