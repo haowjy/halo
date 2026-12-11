@@ -408,9 +408,9 @@ def _colocated_preflight_window(model, async_config: AsyncRolloutConfig) -> Iter
     dist_init = torch.distributed.is_available() and torch.distributed.is_initialized()
     is_rank0 = (not dist_init) or torch.distributed.get_rank() == 0
 
-    def _post_all(path: str, json_body: dict[str, Any] | None = None) -> None:
+    def _post_all(path: str, json_body: dict[str, object] | None = None) -> None:
         def _one(url: str) -> None:
-            kwargs: dict[str, Any] = {"timeout": timeout}
+            kwargs: dict[str, object] = {"timeout": timeout}
             if json_body is not None:
                 kwargs["json"] = json_body
             resp = requests.post(f"{url.rstrip('/')}{path}", **kwargs)
