@@ -613,7 +613,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             make_meld_scorer(self._meld_semaphore, self._meld_device) if self._live_author_meld_best_of >= 2 else None
         )
         conv = episode.state["converse"]
-        if self._live_author and task.kind != "roleplay" and episode.actors.get("author") == "scripted":
+        if (
+            self._live_author
+            and task.kind != "roleplay"
+            and episode.actors.get("author") == "scripted"
+            and not task.payload.get("keep_scripted_author")
+        ):
             episode.actors["author"] = LIVE_AUTHOR_CAST
             max_followups = effective_max_followups(self._live_author_max_followups, task.payload.get("author_agenda"))
             conv["max_turns"] = max(conv["max_turns"], 2 + 2 * max_followups)

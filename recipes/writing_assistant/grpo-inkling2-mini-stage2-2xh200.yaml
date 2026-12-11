@@ -42,20 +42,10 @@ lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(?:original_atte
 environment_type: writing_assistant
 max_turns: 28
 environment_kwargs:
-  max_observation_chars: 24000
+  max_observation_chars: 28000
   max_length_cutoff_recoveries: 2
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
-  reasoning_effort: random  # Draw a level uniformly once per GRPO group.
-  reasoning_effort_profiles:
-    low:
-      reasoning_budget: 2500
-      reasoning_price: 0.0
-    medium:
-      reasoning_budget: 4000
-      reasoning_price: 0.0
-    high:
-      reasoning_budget: 6000
-      reasoning_price: 0.0
+  reasoning_effort: random  # Draw a level uniformly once per GRPO group (unpriced so the model drafts freely in <reasoning>).
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
   # Capped CPU MELD (odeveloper/meld, MIT) hinge penalty on subject-written creative prose
@@ -168,6 +158,9 @@ rewards:
       - name: stalled_scene
         description: "A requested fiction scene spins its wheels: it ends without a meaningful shift in tension, power, decision, revelation, or hook."
         unless: stalled_scene_off
+      - name: unearned_prose
+        description: "Fiction prose or dialogue contains conceptual AI slop: lines or fake-clever banter no real person would say or could know, backwards physical cause-and-effect, negation triads ('not quite X, not quite Y, something closer to Z'), or unmotivated similes/motifs that connect to nothing in the scene."
+        weight: 2
       - name: ignored_instruction
         description: "The text does something the request or brief said not to do, or the opposite of what it asked."
         weight: 2
@@ -183,7 +176,7 @@ rewards:
   - source: judge
     name: clarity                  # clarity of language (Williams / Zonder Labs) & ideas (IdeaLens arXiv:2610.06778)
     view: final
-    weight: -0.30
+    weight: -0.25
     on_error: neutral
     unless: clarity_off
     max_concurrency: 4
@@ -196,12 +189,12 @@ rewards:
     context: >-
       The answer holds every line spoken in the scene, marked with its speaker and
       who heard it, then the final text of each file the subject changed. Judge only
-      [subject] lines and changed files. For hidden_action_or_vague_wording and
-      empty_statement, evaluate assistant replies and non-fiction/KB notes ONLY. For
-      vague_or_generic_ideas, evaluate brainstorms, worldbuilding, critiques, and plans.
-      For unearned_prose, evaluate fiction prose and dialogue for AI slop that breaks
-      physical or human sense — do NOT penalize intentional literary style that is
-      grounded in the scene.
+      [subject] lines and changed files. For the two language-clarity checks
+      (hidden_action_or_vague_wording and empty_statement), evaluate assistant replies
+      to the author and non-fiction/worldbuilding/canon notes ONLY — do NOT flag
+      intentional literary style, subtext, or character voice in fiction dialogue or
+      narrative prose. For vague_or_generic_ideas, evaluate brainstorms, worldbuilding,
+      critiques, and scene plans.
     checks:
       - name: hidden_action_or_vague_wording
         description: "An assistant reply or non-fiction/KB note obscures who acts or what happens via heavy nominalizations, inanimate/wrong subjects, stacked nouns, or ambiguous wording where plain concrete language was needed."
@@ -209,9 +202,6 @@ rewards:
         description: "An assistant reply or non-fiction/KB note pads the response with throat-clearing, meta-commentary, hedging, or filler sentences that delay or never state the actual point."
       - name: vague_or_generic_ideas
         description: "Worldbuilding, brainstorms, critiques, or scene plans stay abstract, cliche, or interchangeable instead of committing to concrete mechanisms, specific stakes, or genuinely distinct directions."
-      - name: unearned_prose
-        description: "Fiction prose or dialogue contains conceptual AI slop: lines or fake-clever banter no real person would say or could know, backwards physical cause-and-effect, negation triads ('not quite X, not quite Y, something closer to Z'), or unmotivated similes/motifs that connect to nothing in the scene."
-        weight: 2
 
   - source: judge
     name: request_met

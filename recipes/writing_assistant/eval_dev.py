@@ -1224,7 +1224,7 @@ def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssist
     # Never inherit the training live author or its counterpart endpoint and key into keyless dev eval;
     # the --author-* flags below set them as one set.
     for key in list(env_kwargs):
-        if key == "live_author" or key.startswith("counterpart_"):
+        if key in ("live_author", "live_roleplay_counterparts") or key.startswith("counterpart_"):
             env_kwargs.pop(key)
     env_kwargs["require_train_split"] = False
 

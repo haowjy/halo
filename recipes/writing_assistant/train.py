@@ -32,12 +32,18 @@ class WarmStartAdapterCallback(TrainerCallback):
         **kwargs,
     ) -> None:
         init_dir = os.environ.get("WA_INIT_ADAPTER_DIR", "").strip()
-        if not init_dir or self._loaded or model is None:
+        if not init_dir or self._loaded:
             return
         if state.global_step > 0:
             self._loaded = True
             return
+        if model is None:
+            raise RuntimeError(f"WA_INIT_ADAPTER_DIR={init_dir!r} is set but trainer passed model=None")
         loaded = restore_adapters(init_dir, model, is_cp_mode=True)
+        if loaded is None:
+            raise FileNotFoundError(
+                f"WA_INIT_ADAPTER_DIR={init_dir!r} contains no adapter_model.safetensors or adapter_model.bin"
+            )
         self._loaded = True
         if state.is_world_process_zero:
             print(f"[WarmStartAdapterCallback] Loaded Stage-1 LoRA adapter from {loaded}", flush=True)
