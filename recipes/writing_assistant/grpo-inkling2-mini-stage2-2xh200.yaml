@@ -40,7 +40,7 @@ lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(?:original_attention\.)?(q_proj|k_proj|v_proj|o_proj)\.linear'
 
 environment_type: writing_assistant
-max_turns: 64
+max_turns: 28
 environment_kwargs:
   max_observation_chars: 24000
   max_length_cutoff_recoveries: 2
@@ -48,13 +48,13 @@ environment_kwargs:
   reasoning_effort: random  # Draw a level uniformly once per GRPO group.
   reasoning_effort_profiles:
     low:
-      reasoning_budget: 4000
+      reasoning_budget: 1500
       reasoning_price: 0.01
     medium:
-      reasoning_budget: 8000
+      reasoning_budget: 2500
       reasoning_price: 0.01
     high:
-      reasoning_budget: 16000
+      reasoning_budget: 4000
       reasoning_price: 0.01
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
@@ -247,10 +247,10 @@ rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
-rollout_max_tokens: 6144
+rollout_max_tokens: 8192
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 900
+request_timeout: 1500
 episode_timeout: 2700
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
