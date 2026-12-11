@@ -7,7 +7,7 @@
 #       --pad-token '<|endoftext|>' --max-model-len 49152 --max-batch-size 16 --batch-wait-ms 75 \
 #       --experts-implementation batched_mm --compile-decode
 # Trainer across GPUs 0,1 (launch after sleeping the rollout server via POST /sleep):
-#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 \
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True DIST_NCCL_TIMEOUT_MINUTES=150 HALO_DATASET_NUM_PROC=1 \
 #     CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 recipes/writing_assistant/train.py \
 #       recipes/writing_assistant/grpo-inkling2-mini-stage2-2xh200.yaml
 #
@@ -45,7 +45,7 @@ environment_kwargs:
   max_observation_chars: 28000
   max_length_cutoff_recoveries: 1
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
-  reasoning_effort: random  # Uniform draw across low/medium/high (unpriced free drafting; 16384 turn cap lets high finish in 1 shot).
+  reasoning_effort: high  # Uniform high thinking across long-context Stage 2 groups (16384 turn cap lets high finish in 1 shot).
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
   # Capped CPU MELD (odeveloper/meld, MIT) hinge penalty on subject-written creative prose
@@ -241,10 +241,10 @@ rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
 rollout_max_tokens: 16384
-# Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
+# Launch with DIST_NCCL_TIMEOUT_MINUTES=150 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
-request_timeout: 2700
-episode_timeout: 4500
+request_timeout: 3600
+episode_timeout: 7200
 rollout_reasoning_end_token: "<|end_message|>"
 rollout_actor_budget: 16
 
