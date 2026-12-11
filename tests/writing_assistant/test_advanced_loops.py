@@ -130,7 +130,7 @@ def test_build_author_system_prompt_with_agenda_and_secret_isolation():
     (episode,) = Situations().setup(task, None, at=position)
 
     prompt = build_author_system_prompt(episode, "author", payload, files)
-    assert "Session plan" in prompt
+    assert "Other things you want to work through" in prompt
     assert "1. Expand the pier confrontation in chapters/ch1.md." in prompt
     assert "2. Rename Red Guild to Amber Compact across chapters/ch1.md and kb/factions.md" in prompt
     assert "3. Tighten the closing dialogue without breaking canon." in prompt

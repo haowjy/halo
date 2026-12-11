@@ -212,7 +212,7 @@ def build_author_system_prompt(
         task_payload,
         style_key=episode.task_id,
         end_instruction=(
-            "Use the message tool to reply to the co-writer, or call conversation_end once you have what you need and the conversation reaches a natural pause."
+            "Use the message tool to reply, or call conversation_end when you have what you need and the chat reaches a natural pause."
         ),
     )
     sections: list[str] = [brief]
@@ -220,9 +220,8 @@ def build_author_system_prompt(
     if agenda:
         numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
         sections.append(
-            "Session plan (work through these in order, one or two points at a time; react to what the co-writer "
-            "actually wrote or edited before moving on, and only call conversation_end once the plan is covered "
-            "or they stall):\n"
+            "Other things you want to work through as the chat goes (bring up one at a time, reacting to what they "
+            "actually wrote, and call conversation_end once you've covered them or they stall):\n"
             f"{numbered}"
         )
     files_section = _format_starting_files(
@@ -231,7 +230,7 @@ def build_author_system_prompt(
         task_payload,
         starting_files,
         max_world_chars=max_world_chars,
-        header="Workspace files (starting state — do not edit files yourself; react to what the co-writer changes):",
+        header="Your current project files (for reference only — let your co-writer make the edits):",
     )
     if files_section:
         sections.append(files_section)
