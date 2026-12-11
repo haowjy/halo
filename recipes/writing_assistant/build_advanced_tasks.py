@@ -157,7 +157,8 @@ def filter_rows_by_split(
         task = row.get("task") or {}
         task_split = str(task.get("split") or row_split)
         if row_split != task_split:
-            raise ValueError(f"{row.get('situation_id')}: row split {row_split!r} != task split {task_split!r}")
+            row_id = row.get("task_id") or row.get("situation_id")
+            raise ValueError(f"{row_id}: row split {row_split!r} != task split {task_split!r}")
         files = row.get("files") or {}
         acl = row.get("file_acl") or {}
         reject_private(row_split, set(files.keys()) | set(acl.keys()))
@@ -369,7 +370,7 @@ def build_author_loop_row(base_row: Mapping[str, Any], *, index: int, rng: rando
             "file_acl": file_acl,
             "kind": kind,
             "world": world,
-            "situation_id": sit_id,
+            "task_id": sit_id,
             "split": split,
             "initial_state": row.get("initial_state", "project"),
             "origin": row.get("origin", "generated"),
@@ -537,7 +538,7 @@ def build_roleplay_loop_row(base_row: Mapping[str, Any], *, index: int, rng: ran
             "file_acl": file_acl,
             "kind": "roleplay",
             "world": world,
-            "situation_id": sit_id,
+            "task_id": sit_id,
             "split": split,
             "initial_state": row.get("initial_state", "project"),
             "origin": row.get("origin", "generated"),
@@ -627,7 +628,7 @@ def _select_world_bases(rows: Sequence[dict[str, Any]], *, prefer_kind: str | No
     """Pick the richest base row per world, preferring `prefer_kind` when available."""
     by_world: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        world = str(row.get("world") or row.get("situation_id") or "world")
+        world = str(row.get("world") or row.get("task_id") or row.get("situation_id") or "world")
         by_world.setdefault(world, []).append(row)
 
     chosen: list[dict[str, Any]] = []
@@ -716,8 +717,9 @@ def validate_rows(rows: Sequence[Mapping[str, Any]], *, require_train_split: boo
                         if (
                             norm_path_safe(path) in excluded or not episode.readable(actor, path)
                         ) and f"### {path}" in prompt:
+                            row_id = row.get("task_id") or row.get("situation_id")
                             raise ValueError(
-                                f"{row['situation_id']}: restricted file {path!r} leaked into {actor!r} prompt"
+                                f"{row_id}: restricted file {path!r} leaked into {actor!r} prompt"
                             )
 
     asyncio.run(_check())

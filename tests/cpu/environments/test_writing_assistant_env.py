@@ -265,7 +265,7 @@ def play(isolated_registry):
             "files": json.dumps(files),
             "file_revs": json.dumps(dict.fromkeys(files, 1)),
             "file_acl": '{"held/": []}',
-            "situation_id": "test/start",
+            "task_id": "test/start",
             "split": "train",
             "initial_state": "story" if kind == "rebuild_kb" else "project",
         }
@@ -784,7 +784,7 @@ def test_rebuild_kb_passes_when_live_author_ends_conversation(isolated_registry,
         "files": json.dumps(files),
         "file_revs": json.dumps({"manuscript/chapter-001.md": 1}),
         "file_acl": '{"held/": []}',
-        "situation_id": "test/rebuild-live",
+        "task_id": "test/rebuild-live",
         "split": "train",
         "initial_state": "story",
     }
@@ -826,17 +826,17 @@ def test_rebuild_kb_passes_when_live_author_ends_conversation(isolated_registry,
 def test_order_jsonl_longest_first(tmp_path):
     rows = [
         {
-            "situation_id": "short",
+            "task_id": "short",
             "task": json.dumps({"payload": {"context_estimate": {"expected_rollout_tokens": 1200}}}),
             "files": json.dumps({"a.md": "x" * 100}),
         },
         {
-            "situation_id": "long",
+            "task_id": "long",
             "task": json.dumps({"payload": {"context_estimate": {"expected_rollout_tokens": 9000}}}),
             "files": json.dumps({"a.md": "x" * 50}),
         },
         {
-            "situation_id": "fallback_medium",
+            "task_id": "fallback_medium",
             "task": json.dumps({"payload": {}}),
             "files": json.dumps({"a.md": "x" * 12000}),
         },
@@ -845,7 +845,7 @@ def test_order_jsonl_longest_first(tmp_path):
     dst = tmp_path / "out.jsonl"
     src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     assert order_jsonl_longest_first(src, dst) == 3
-    ordered = [json.loads(line)["situation_id"] for line in dst.read_text(encoding="utf-8").splitlines()]
+    ordered = [json.loads(line)["task_id"] for line in dst.read_text(encoding="utf-8").splitlines()]
     assert ordered == ["long", "fallback_medium", "short"]
 
 

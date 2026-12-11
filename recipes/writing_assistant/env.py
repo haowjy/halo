@@ -127,7 +127,7 @@ class _Situation:
     started_at: float = field(default_factory=time.monotonic)
     live_author_wall_s: float = 0.0
     meld_wall_s: float = 0.0
-    situation_id: str = ""
+    task_id: str = ""
     world: str = ""
 
     @property
@@ -563,9 +563,12 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
 
     async def _reset_single_async(self, prompt, context=None):
         context = context or {}
-        missing = [key for key in (*JSON_FIELDS, "situation_id", "split") if key not in context]
+        missing = [key for key in (*JSON_FIELDS, "split") if key not in context]
+        if "task_id" not in context and "situation_id" not in context:
+            missing.append("task_id")
         if missing:
             raise ValueError(f"Writing Assistant row needs context_fields: missing {', '.join(missing)}")
+        task_id = str(context.get("task_id") or context.get("situation_id") or "")
         row = {key: json.loads(context[key]) for key in JSON_FIELDS}
         task = Task(**row["task"])
         if context["split"] != task.split:
@@ -578,7 +581,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
         if task_prompt(prompt) != task.payload["request"]:
             raise ValueError(f"{task.task_id}: prompt differs from the situation opening")
         position = Episode(
-            context["situation_id"],
+            task_id,
             task.task_id,
             task.suite,
             task.split,
@@ -650,14 +653,14 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             acl.copy(),
             _active_judges(task, episode),
             live_actors=live_actors,
-            situation_id=str(context["situation_id"]),
+            task_id=task_id,
             world=str(context.get("world", "")),
         )
         _append_episode_log(
             {
                 "event": "reset",
                 "t": time.time(),
-                "situation_id": state.situation_id,
+                "task_id": state.task_id,
                 "kind": task.kind,
             }
         )
@@ -679,13 +682,15 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             slices["action"] = str(seed["action"])
         if isinstance(ctx_est := task.payload.get("context_estimate"), dict) and ctx_est.get("bucket"):
             slices["context_bucket"] = str(ctx_est["bucket"])
+        traj_context = {
+            k: context[k]
+            for k in ("kind", "world", "task_id", "split", "initial_state", "origin")
+            if k in context
+        }
+        traj_context["task_id"] = task_id
         trajectory = self._init_trajectory(
             delivery.content,
-            {
-                k: context[k]
-                for k in ("kind", "world", "situation_id", "split", "initial_state", "origin")
-                if k in context
-            },
+            traj_context,
             system_prompt=delivery.brief,
             extra_info={_STATE: state, "slices": slices, **initial_tool_counters({})},
         )
@@ -997,7 +1002,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
             {
                 "event": "graded",
                 "t": time.time(),
-                "situation_id": state.situation_id,
+                "task_id": state.task_id,
                 "kind": kind,
                 "status": episode.status,
                 "failure": episode.failure_reason,
@@ -1044,7 +1049,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     snapshot = snapshot_from_episode(
                         episode,
                         world=state.world,
-                        situation_id=state.situation_id,
+                        task_id=state.task_id,
                         reward=total_reward,
                         solved=bool(success),
                         completed=bool(complete),
@@ -1054,7 +1059,7 @@ class WritingAssistantEnv(AsyncEnvironmentBase):
                     )
                     write_snapshot(snapshot, snapshot_dir)
                 except Exception:
-                    logger.warning("Failed to write Stage-2 snapshot for %s", state.situation_id, exc_info=True)
+                    logger.warning("Failed to write Stage-2 snapshot for %s", state.task_id, exc_info=True)
         return grade
 
     def _cut_short(self, trajectory: Trajectory) -> bool:

@@ -212,7 +212,7 @@ rewards:
 dataset:
   - /tmp/writing-assistant-train.jsonl
 shuffle_dataset: false
-context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
+context_fields: [task, files, file_revs, file_acl, kind, world, task_id, split, initial_state, origin]
 
 rollout_backend: transformers
 rollout_server_url: http://localhost:8000

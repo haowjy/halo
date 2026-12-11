@@ -30,8 +30,8 @@ parsers. A local endpoint without authentication can take a dummy
 ```bash
 python -m recipes.writing_assistant.eval --env_type writing_assistant \
   --dataset /tmp/alder-quay-halo.jsonl --base_url http://localhost:8000/v1 \
-  --model google/gemma-4-26B-A4B-it --api_key unused --group_by kind --id_field situation_id \
-  --context_fields task files file_revs file_acl kind world situation_id split initial_state origin
+  --model google/gemma-4-26B-A4B-it --api_key unused --group_by kind --id_field task_id \
+  --context_fields task files file_revs file_acl kind world task_id split initial_state origin
 ```
 
 Export a `train` world to `/tmp/writing-assistant-train.jsonl` or point the

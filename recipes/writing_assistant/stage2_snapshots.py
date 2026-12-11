@@ -251,7 +251,7 @@ def snapshot_from_episode(
     episode: Episode,
     *,
     world: str = "",
-    situation_id: str = "",
+    task_id: str = "",
     reward: float,
     solved: bool,
     completed: bool = True,
@@ -285,7 +285,7 @@ def snapshot_from_episode(
     return {
         "schema_version": 1,
         "world": world or str(episode.meta.get("world") or ""),
-        "situation_id": situation_id or episode.ep_id,
+        "task_id": task_id or episode.ep_id,
         "source_task_id": str(task.get("task_id") or episode.task_id),
         "source_kind": str(task.get("kind") or episode.meta.get("task_kind") or ""),
         "split": episode.split,
@@ -305,19 +305,19 @@ def snapshot_from_episode(
     }
 
 
-def _safe_filename_stem(situation_id: str) -> str:
-    cleaned = _SAFE_NAME_RE.sub("_", situation_id).strip("._")
+def _safe_filename_stem(task_id: str) -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", task_id).strip("._")
     return cleaned[:96] or "snapshot"
 
 
 def write_snapshot(snapshot: Mapping[str, Any], snapshot_dir: str | Path) -> Path:
-    """Atomically write a snapshot JSON file to `<snapshot_dir>/<situation_id>_<hash>.json`."""
+    """Atomically write a snapshot JSON file to `<snapshot_dir>/<task_id>_<hash>.json`."""
     target_dir = Path(snapshot_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     payload_bytes = serialized.encode("utf-8")
     digest = hashlib.sha256(payload_bytes).hexdigest()[:12]
-    stem = _safe_filename_stem(str(snapshot.get("situation_id") or "snapshot"))
+    stem = _safe_filename_stem(str(snapshot.get("task_id") or snapshot.get("situation_id") or "snapshot"))
     target = target_dir / f"{stem}_{digest}.json"
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{stem}_", suffix=".tmp", dir=target_dir)
@@ -339,8 +339,12 @@ def load_snapshot(path: str | Path) -> dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a JSON object")
-    required = ("situation_id", "split", "files", "file_revs", "file_acl")
+    required = ("split", "files", "file_revs", "file_acl")
     missing = [key for key in required if key not in data]
+    if "task_id" not in data and "situation_id" not in data:
+        missing.insert(0, "task_id")
     if missing:
         raise ValueError(f"{path}: snapshot missing required fields: {', '.join(missing)}")
+    if "task_id" not in data and "situation_id" in data:
+        data["task_id"] = data["situation_id"]
     return data

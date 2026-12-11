@@ -68,6 +68,17 @@ from recipes.writing_assistant.episode_helpers import must_not_read_paths, subje
 
 logger = logging.getLogger(__name__)
 
+
+def _row_task_id(row: Mapping[str, Any], default: str = "") -> str:
+    """Return task_id from a dataset or eval row, falling back to legacy situation_id."""
+    value = row.get("task_id")
+    if value is not None and value != "":
+        return str(value)
+    value = row.get("situation_id")
+    if value is not None and value != "":
+        return str(value)
+    return default
+
 _DEFECT_KEYS: tuple[str, ...] = (
     "broke_frame",
     "addressed_to_grader",
@@ -1089,7 +1100,7 @@ async def _run_episode(
         effort,
         _request_turn,
         rollout,
-        log_prefix=f"eval_dev[{row.get('world', '')}/{row.get('situation_id', '')}]",
+        log_prefix=f"eval_dev[{row.get('world', '')}/{_row_task_id(row)}]",
         keep_lost=lambda exc: True,
     )
     traj = played.trajectory
@@ -1100,7 +1111,7 @@ async def _run_episode(
     if lost is not None and not request_fault:
         return {
             "world": row.get("world", ""),
-            "situation_id": row.get("situation_id", ""),
+            "task_id": _row_task_id(row),
             "kind": row.get("kind", ""),
             "split": row.get("split", ""),
             "seed": ep_seed,
@@ -1156,7 +1167,7 @@ async def _run_episode(
     turn_degradation = _compute_turn_degradation(snapshot.get("subject_turn_texts") or [])
     record: dict[str, Any] = {
         "world": row.get("world", ""),
-        "situation_id": row.get("situation_id", ""),
+        "task_id": _row_task_id(row),
         "kind": row.get("kind", ""),
         "split": row.get("split", ""),
         "builder_model": builder_model,
@@ -1298,7 +1309,7 @@ async def _cmd_run_async(args: argparse.Namespace) -> dict[str, Any]:
 
     # Resume key includes model so records from a different model are never reused.
     done_keys = {
-        (str(r.get("model", "")), str(r["world"]), str(r["situation_id"]), int(r["seed"]))
+        (str(r.get("model", "")), str(r["world"]), _row_task_id(r), int(r["seed"]))
         for r in existing_all
         if not r.get("error")
     }
@@ -1307,7 +1318,7 @@ async def _cmd_run_async(args: argparse.Namespace) -> dict[str, Any]:
     for row_idx, row in enumerate(rows):
         for rep in range(args.repeats):
             ep_seed = args.seed + rep
-            key = (args.model, str(row["world"]), str(row["situation_id"]), ep_seed)
+            key = (args.model, str(row["world"]), _row_task_id(row), ep_seed)
             if key not in done_keys:
                 pending.append((row_idx, row, rep, ep_seed))
 
@@ -1336,13 +1347,13 @@ async def _cmd_run_async(args: argparse.Namespace) -> dict[str, Any]:
                         logger.warning(
                             "Episode %s/%s (seed=%d) failed: %s",
                             row.get("world"),
-                            row.get("situation_id"),
+                            _row_task_id(row),
                             ep_seed,
                             describe_exception(exc),
                         )
                         record = {
                             "world": row.get("world", ""),
-                            "situation_id": row.get("situation_id", ""),
+                            "task_id": _row_task_id(row),
                             "kind": row.get("kind", ""),
                             "split": row.get("split", ""),
                             "seed": ep_seed,
@@ -1391,10 +1402,10 @@ async def _cmd_run_async(args: argparse.Namespace) -> dict[str, Any]:
         finally:
             env.close()
 
-    # Deduplicate records for this model by (world, situation_id, seed), keeping latest entry.
+    # Deduplicate records for this model by (world, task_id, seed), keeping latest entry.
     deduped: dict[tuple[str, str, int], dict[str, Any]] = {}
     for rec in [*resumed_for_model, *new_records]:
-        k = (str(rec["world"]), str(rec["situation_id"]), int(rec["seed"]))
+        k = (str(rec["world"]), _row_task_id(rec), int(rec["seed"]))
         deduped[k] = rec
     model_records = list(deduped.values())
 
@@ -1683,7 +1694,7 @@ async def _judge_single_order(
     model: str,
     *,
     world: str,
-    situation_id: str,
+    task_id: str,
     kind: str,
     context_block: str,
     resp_a: str,
@@ -1693,7 +1704,7 @@ async def _judge_single_order(
     max_attempts: int = 3,
 ) -> tuple[str, set[str], set[str], str]:
     prompt = (
-        f"World: {world}\nSituation: {situation_id}\nKind: {kind}\n\n"
+        f"World: {world}\nSituation: {task_id}\nKind: {kind}\n\n"
         f"{context_block}"
         f"=== RESPONSE A ===\n{resp_a}\n\n"
         f"=== RESPONSE B ===\n{resp_b}\n\n"
@@ -1757,16 +1768,16 @@ async def _run_layer_b_judges(
                 base_text = _strip_model_ids(str(base_ep.get("final_answer", "")), model_ids)
                 trained_text = _strip_model_ids(str(trained_ep.get("final_answer", "")), model_ids)
                 world = str(base_ep["world"])
-                situation_id = str(base_ep["situation_id"])
+                task_id = _row_task_id(base_ep)
                 kind = str(base_ep.get("kind", ""))
-                context_block = _build_judge_context_block(dataset_index.get((world, situation_id)))
+                context_block = _build_judge_context_block(dataset_index.get((world, task_id)))
                 try:
                     async with sem:
                         w_fwd, def_a_fwd, def_b_fwd, _ = await _judge_single_order(
                             _client,
                             _spec.model,
                             world=world,
-                            situation_id=situation_id,
+                            task_id=task_id,
                             kind=kind,
                             context_block=context_block,
                             resp_a=base_text,
@@ -1778,7 +1789,7 @@ async def _run_layer_b_judges(
                             _client,
                             _spec.model,
                             world=world,
-                            situation_id=situation_id,
+                            task_id=task_id,
                             kind=kind,
                             context_block=context_block,
                             resp_a=trained_text,
@@ -1789,7 +1800,7 @@ async def _run_layer_b_judges(
                 except Exception as exc:
                     return {
                         "world": world,
-                        "situation_id": situation_id,
+                        "task_id": task_id,
                         "seed": int(base_ep["seed"]),
                         "winner": None,
                         "order_flipped": False,
@@ -1806,7 +1817,7 @@ async def _run_layer_b_judges(
                 trained_defects = {d: (int(d in def_b_fwd) + int(d in def_a_rev)) / 2.0 for d in _DEFECT_KEYS}
                 return {
                     "world": world,
-                    "situation_id": situation_id,
+                    "task_id": task_id,
                     "seed": int(base_ep["seed"]),
                     "winner": winner,
                     "order_flipped": order_flipped,
@@ -1927,11 +1938,12 @@ def _export_blind_pack(
                 "changed_files": _strip_model_ids_in_files(trained_ep.get("changed_files") or {}, model_ids),
             }
             left_view, right_view = (trained_view, base_view) if swap else (base_view, trained_view)
-            ds_row = dataset_index.get((str(base_ep["world"]), str(base_ep["situation_id"]))) or {}
+            base_task_id = _row_task_id(base_ep)
+            ds_row = dataset_index.get((str(base_ep["world"]), base_task_id)) or {}
             item: dict[str, Any] = {
                 "pair_id": pair_id,
                 "world": base_ep["world"],
-                "situation_id": base_ep["situation_id"],
+                "task_id": base_task_id,
                 "kind": base_ep.get("kind", ""),
                 "seed": int(base_ep["seed"]),
                 "left": left_view,
@@ -1948,7 +1960,7 @@ def _export_blind_pack(
                 "left_model": trained_ep.get("model") if swap else base_ep.get("model"),
                 "right_model": base_ep.get("model") if swap else trained_ep.get("model"),
                 "world": base_ep["world"],
-                "situation_id": base_ep["situation_id"],
+                "task_id": base_task_id,
                 "seed": int(base_ep["seed"]),
             }
 
@@ -1966,18 +1978,18 @@ def _export_blind_pack(
 async def _cmd_compare_async(args: argparse.Namespace) -> dict[str, Any]:
     base_rows = [r for r in _read_jsonl(args.base) if not r.get("error")]
     trained_rows = [r for r in _read_jsonl(args.trained) if not r.get("error")]
-    base_map = {(str(r["world"]), str(r["situation_id"]), int(r["seed"])): r for r in base_rows}
-    trained_map = {(str(r["world"]), str(r["situation_id"]), int(r["seed"])): r for r in trained_rows}
+    base_map = {(str(r["world"]), _row_task_id(r), int(r["seed"])): r for r in base_rows}
+    trained_map = {(str(r["world"]), _row_task_id(r), int(r["seed"])): r for r in trained_rows}
 
     shared_keys = sorted(set(base_map) & set(trained_map))
     pairs = [(base_map[k], trained_map[k]) for k in shared_keys]
     if not pairs:
-        raise ValueError("No paired episodes found matching on (world, situation_id, seed).")
+        raise ValueError("No paired episodes found matching on (world, task_id, seed).")
 
     dataset_index: dict[tuple[str, str], Mapping[str, Any]] = {}
     if args.dataset:
         for row in _read_jsonl(args.dataset):
-            dataset_index[(str(row.get("world", "")), str(row.get("situation_id", "")))] = row
+            dataset_index[(str(row.get("world", "")), _row_task_id(row))] = row
 
     layer_a = _compare_layer_a(pairs, seed=args.seed)
     per_world = _compare_slices(pairs, lambda ep: ep.get("world", ""))
@@ -2098,7 +2110,7 @@ def _verify_repos_byte_for_byte(
             raise ValueError(f"Missing git repository for world {world!r} at {repo_dir}")
         ref = ref_map.get(idx) or row.get("state_commit") or row.get("state_tag")
         if not ref:
-            raise ValueError(f"Row {idx} ({row.get('situation_id')}) has no state_commit or state_tag to verify.")
+            raise ValueError(f"Row {idx} ({_row_task_id(row)}) has no state_commit or state_tag to verify.")
         raw_files = _parse_json_field(row.get("files", {})) or {}
         expected_files = {norm_path(p): str(t) for p, t in workspace_only(raw_files).items()}
         tree_out = _git(repo_dir, "ls-tree", "-r", "--name-only", str(ref))
@@ -2184,7 +2196,7 @@ def _cmd_export_repos(args: argparse.Namespace) -> dict[str, Any]:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(text.encode("utf-8"))
             _git(repo_dir, "add", "-A")
-            task_lines = [f"- {r.get('situation_id', '')} ({r.get('kind', '')})" for _, r in states_rows[fp]]
+            task_lines = [f"- {_row_task_id(r)} ({r.get('kind', '')})" for _, r in states_rows[fp]]
             commit_msg = (
                 f"{state_tag}: {world} ({len(task_lines)} eval task"
                 f"{'' if len(task_lines) == 1 else 's'})\n\nTasks:\n" + "\n".join(task_lines)
@@ -2500,7 +2512,7 @@ def _cmd_export_site(args: argparse.Namespace) -> dict[str, Any]:
     for row in dataset_rows:
         w = str(row["world"])
         ds_by_world[w].append(row)
-        ds_lookup[(w, str(row["situation_id"]))] = row
+        ds_lookup[(w, _row_task_id(row))] = row
 
     runs_by_world: dict[str, list[dict[str, Any]]] = defaultdict(list)
     base_eps: dict[tuple[str, str, int], dict[str, Any]] = {}
@@ -2510,7 +2522,7 @@ def _cmd_export_site(args: argparse.Namespace) -> dict[str, Any]:
             continue
         world = str(rec["world"])
         runs_by_world[world].append(rec)
-        key = (world, str(rec["situation_id"]), int(rec["seed"]))
+        key = (world, _row_task_id(rec), int(rec["seed"]))
         if str(rec.get("model", "")) == raw_base_model:
             base_eps[key] = rec
         elif str(rec.get("model", "")) == raw_trained_model:
@@ -2550,7 +2562,7 @@ def _cmd_export_site(args: argparse.Namespace) -> dict[str, Any]:
         total_words = 0
 
         for row in w_rows:
-            sit_id = str(row["situation_id"])
+            sit_id = _row_task_id(row)
             sit_slug = slugify_id(sit_id)
             raw_files = workspace_only(_parse_json_field(row.get("files", {})) or {})
             file_acl = _parse_json_field(row.get("file_acl", {})) or {}
@@ -2594,7 +2606,7 @@ def _cmd_export_site(args: argparse.Namespace) -> dict[str, Any]:
                     "slug": sit_slug,
                     "parent_ep_slug": None,
                     "kb_slug": sit_slug,
-                    "situation_id": sit_id,
+                    "task_id": sit_id,
                     "kind": str(row.get("kind", "")),
                     "request": str(row.get("prompt", "")),
                     "state_commit": row.get("state_commit"),
@@ -2608,7 +2620,7 @@ def _cmd_export_site(args: argparse.Namespace) -> dict[str, Any]:
         for rec in w_runs:
             rec_model = str(rec.get("model", ""))
             model_info = allowed_models[rec_model]
-            sit_id = str(rec["situation_id"])
+            sit_id = _row_task_id(rec)
             ep_seed = int(rec["seed"])
             ep_slug = slugify_id(f"{sit_id}@{model_info.slug}.{ep_seed}")
             if ep_slug in seen_ep_slugs:
