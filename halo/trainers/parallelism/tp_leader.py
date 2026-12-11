@@ -44,14 +44,20 @@ class TPLeaderBroadcastMixin:
             return tp_group(self._device_mesh)
         if self.parallelism_config.is_expert_tp_mode:
             return require_ep_config(self._ep_config).expert_tp_group
+        if self.parallelism_config.is_cp_mode and getattr(self, "cp_config", None) is not None:
+            return self.cp_config.process_group
         return None
 
     def _get_tp_group_src_rank(self) -> int:
-        """Global rank of the group's ``tp_rank == 0``, the source of every leader broadcast."""
+        """Global rank of the group's ``tp_rank == 0`` (or ``cp_rank == 0``), the source of every leader broadcast."""
         if self.parallelism_config.is_tp_mode:
             return get_global_rank() - self._get_tp_rank()
         if self.parallelism_config.is_expert_tp_mode:
             group = require_ep_config(self._ep_config).expert_tp_group
+            if group is not None:
+                return dist.get_process_group_ranks(group)[0]
+        if self.parallelism_config.is_cp_mode and getattr(self, "cp_config", None) is not None:
+            group = self.cp_config.process_group
             if group is not None:
                 return dist.get_process_group_ranks(group)[0]
         return get_global_rank()

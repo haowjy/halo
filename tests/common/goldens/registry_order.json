@@ -297,7 +297,11 @@
   "BailingMoeV2FlashAttention2": "BailingMoeV2UlyssesAttention",
   "BailingMoeV2SdpaAttention": "BailingMoeV2UlyssesAttention",
   "Mistral4Attention": "Mistral4UlyssesAttention",
-  "Glm4MoeLiteAttention": "Glm4MoeLiteUlyssesAttention"
+  "Glm4MoeLiteAttention": "Glm4MoeLiteUlyssesAttention",
+  "Inkling2SlidingAttention": "Inkling2AllGatherAttentionCP",
+  "Inkling2FullAttention": "Inkling2AllGatherAttentionCP",
+  "Inkling2LoopSlidingAttention": "Inkling2AllGatherAttentionCP",
+  "Inkling2LoopFullAttention": "Inkling2AllGatherAttentionCP"
  },
  "pp backbone claims": [
   "Glm4MoeLiteModel",

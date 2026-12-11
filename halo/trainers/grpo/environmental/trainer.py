@@ -107,6 +107,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 
     # The batches are built text-only: the build assembles a fixed set of text tensors.
     _SCORED_BATCHES_CARRY_IMAGES = False
+    SUPPORTS_CP = True
 
     PP_REFUSAL = (
         "inherits online GRPO's cross-stage engine weight-sync and rollout-phase forward blockers, and "
@@ -125,6 +126,19 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
         self._log_phase_times = self.async_config.log_phase_times
         _, kwargs = self._begin_on_policy_init(args, kwargs)
+        if self.parallelism_config.is_cp_mode:
+            cfg = self.async_config
+            unsupported = (
+                (not cfg.use_chunked_grpo_logprobs, "use_chunked_grpo_logprobs: false"),
+                (cfg.packed_microbatch_tokens is not None, "packed_microbatch_tokens"),
+                (cfg.score_centering_top_k is not None, "score_centering_top_k"),
+                (cfg.routing_replay != "none", "routing_replay"),
+            )
+            if rejected := [name for active, name in unsupported if active]:
+                raise ValueError(
+                    "Environmental GRPO with CP requires unpacked chunked sampled-token scoring; "
+                    f"disable these settings: {', '.join(rejected)}."
+                )
         self._environment_spec, self._env_config_dict = _resolve_environment_spec(
             kwargs.pop("environment_config", None),
             kwargs.pop("environment_cls", None),

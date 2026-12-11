@@ -8,6 +8,8 @@ import torch.nn as nn
 
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.families import ULYSSES_ATTENTION_MAP, ULYSSES_GATED_DELTA_MAP
+from halo.distributed.context_parallel.inkling2_cp import Inkling2AllGatherAttentionCP
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.layout import LINEAR_ATTENTION_LAYER_TYPE, has_linear_attention_layers
 from halo.models.attention.selection import VARLEN_ATTN_IMPLEMENTATIONS, effective_attn_implementation
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -53,20 +55,6 @@ _UNSUPPORTED_SEQUENCE_AXIS_LAYERS: dict[str, str] = {
         "around each decoder sublayer)",
         "Inkling also positions via an additive relative-logits bias that flash_attn_func cannot take, so "
         "no Ulysses wrapper is possible. Inkling does not support CP — use EP (optionally + ETP) instead.",
-    ),
-    **dict.fromkeys(
-        (
-            "Inkling2ShortConvolution",
-            "Inkling2DynamicShortConvolution",
-            "Inkling2LoopShortConvolution",
-            "Inkling2LoopDynamicShortConvolution",
-        ),
-        _sequence_axis_detail(
-            "this depthwise causal Conv1d runs (Inkling 2 applies it to the projected K/V inside attention and "
-            "after each decoder sublayer)",
-            "Inkling 2 also adds a relative-logits bias and a sink to every attention call, which flash_attn_func "
-            "cannot take, so no Ulysses wrapper is possible. Inkling 2 does not support CP — use EP.",
-        ),
     ),
     "BailingMoeV2LinearAttention": _sequence_axis_detail(
         "``Ring-mini-linear-2.0`` runs Lightning Attention-2 (an ``fla`` gated-linear recurrence) in most of its layers",
@@ -135,6 +123,13 @@ def reject_unsupported_ulysses_model(model: nn.Module, cp_size: int) -> None:
     # A composite (VLM) wrapper records the backend on the text sub-config and only sometimes mirrors
     # it up, so reading the top level alone would misreport a model that is running flash attention.
     attn_impl = effective_attn_implementation(config)
+    if wrapper_cls is Inkling2AllGatherAttentionCP and attn_impl != INKLING2_RELATIVE_FLEX:
+        device_type = next(attention_module.parameters()).device.type
+        if attn_impl != "eager" or device_type not in ("cpu", "meta"):
+            raise CPConfigError(
+                f"Inkling 2 CP requires attn_implementation='{INKLING2_RELATIVE_FLEX}' on CUDA "
+                f"or 'eager' on CPU; got {attn_impl!r} on {device_type}."
+            )
     if wrapper_cls.REQUIRES_FLASH_ATTN_LABEL and attn_impl not in SUPPORTED_ATTN_IMPLEMENTATIONS:
         raise CPConfigError(
             f"Ulysses CP requires Flash Attention. "
@@ -160,12 +155,13 @@ def reject_unsupported_ulysses_model(model: nn.Module, cp_size: int) -> None:
             f"For VLM models, check text_config.num_key_value_heads."
         ) from e
 
-    for label, num_heads in (("Q", num_q_heads), ("KV", num_kv_heads)):
-        if num_heads % cp_size != 0:
-            raise CPConfigError(
-                f"{label} heads ({num_heads}) must be divisible by context_parallel_size ({cp_size}). Choose a "
-                f"context_parallel_size that divides {num_heads} evenly."
-            )
+    if getattr(wrapper_cls, "REQUIRES_HEAD_DIVISIBILITY", True):
+        for label, num_heads in (("Q", num_q_heads), ("KV", num_kv_heads)):
+            if num_heads % cp_size != 0:
+                raise CPConfigError(
+                    f"{label} heads ({num_heads}) must be divisible by context_parallel_size ({cp_size}). Choose a "
+                    f"context_parallel_size that divides {num_heads} evenly."
+                )
 
     logger.info(
         f"✓ Model validated for Ulysses CP: "

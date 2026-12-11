@@ -413,7 +413,7 @@ def _kernel_options_on(gpu: tuple[tuple[int, int], int], dtype: torch.dtype) -> 
     with (
         fake_gpu(*gpu),
         mock.patch.object(kernel, "_compiled_flex", compiled),
-        mock.patch.object(kernel, "_row_block_masks", lambda *args: [None, None]),
+        mock.patch.object(kernel, "_row_block_masks", lambda *args, **kwargs: [None, None]),
     ):
         kernel.inkling2_relative_flex_attention(
             None,

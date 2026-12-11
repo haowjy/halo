@@ -6,7 +6,7 @@ The hub ships no bf16 release. Its `config.json` declares `quant_method: modelop
 
 `transformers.models.inkling2` exists since transformers 5.23.0; the image's pin is in [Docker → Image matrix](../infrastructure/docker.md#image-matrix). The composite config's `model_type` is `inkling2`, the text config's `inkling2_text`. Inkling-2-Mini, the family's looped model, has [its own section](#inkling-2-mini).
 
-Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP runs, and ETP runs on bf16 experts; CP, TP, PP and ETP over frozen experts do not ([why](#what-is-refused)).
+Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP and text-only CP run. ETP runs on bf16 experts; TP, PP and ETP over frozen experts are refused.
 
 ## Architecture
 
@@ -42,9 +42,15 @@ The family spec declares the layout once (`INKLING2.frozen_expert_slots` with `A
 
 The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]` shape in bf16. Every non-expert tensor loads as `from_pretrained` loads it. `tests/gpu/parallelism/ep/test_lazy_load_inkling2_frozen.py` pins a tiny release-layout checkpoint against its bf16 dequantization: the banks, the loss, and an adapter step that leaves the banks unchanged.
 
+## Context parallelism
+
+Small and Mini use [contiguous CP chunks](../parallelism/context-parallelism.md) on text rows. Each
+attention layer gathers K/V and keeps its own queries; short convolutions exchange the left halo and
+mask taps from the previous document. CUDA CP uses `inkling2_relative_flex`, warmed with rectangular
+Q/KV at the local rank's offset. CPU CP uses a dense reference, including under the `eager` label.
+
 ## What is refused
 
-- **CP.** The short convolutions run over the sequence axis, so a CP shard severs their receptive field, and the relative-logits bias and sink cannot pass through `flash_attn_func`. Validation rejects the convolution classes by name.
 - **ETP over frozen experts.** `frozen_quantized_experts` refuses `expert_tensor_parallel_size` > 1 at config time ([why](../optimization/low-precision-moe-kernels.md#frozen-expert-banks)). ETP runs on bf16 experts.
 - **TP.** The selective-TP planner cannot shard the per-layer head geometry (`swa_*`), the K/V convolutions or the relative-logits projection.
 - **PP.** Refused by name: the attention residuals' block states are a stack that one activation at a stage boundary does not carry ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
@@ -56,7 +62,7 @@ The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]`
 
 ## LoRA
 
-Attention adapters (the `linear` inside `q_proj`, `k_proj`, `v_proj`, `relative_position_bias` and `o_proj`) train under PEFT; expert adapters train as native grouped adapters ([PEFT](../optimization/peft.md#moe-models--expert-targets-and-full-trained-modules)). On the release both are frozen-bank LoRA. On tiny models `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family inkling2_text` runs bf16 expert and mixed adapters at ep1 and ep2 through a merged save and an exact resume, and checks that ep2 × cp2 is refused.
+Attention adapters (the `linear` inside `q_proj`, `k_proj`, `v_proj`, `relative_position_bias` and `o_proj`) train under PEFT; expert adapters train as native grouped adapters ([PEFT](../optimization/peft.md#moe-models--expert-targets-and-full-trained-modules)). On the release both are frozen-bank LoRA. On tiny models `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family inkling2_text` runs bf16 expert and mixed adapters at ep1 and ep2 through a merged save and an exact resume.
 
 Liger covers the weighted RMSNorm (Gemma casting mode) and the cross-entropy. Inkling 2's softcapped SwiGLU uses the fused expert activation on supported CUDA devices. The head's softcap and vocab cut are the family's declared head transform (`Inkling2HeadTransform`, `halo/models/head_transform.py`), which offline GRPO's chunked log-prob sweep also applies.
 
@@ -168,9 +174,9 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 - **Every call counted.** A looped layer's EP block dispatches and combines once per pass, and under gradient checkpointing each call is its own frame, which the backward replays once (`tests/cpu/parallelism/test_ep_gc_replay.py`). The expert-load counts add every pass: a looped layer's row of `moe_expert_token_counts.json` sums to tokens × `top_k` × 3, and the record names each layer's passes (`passes_per_layer`, [Callbacks](../training-methods/callbacks.md#expert-token-counts-over-the-run)). The FLOPs model counts a parameter once per call and the attention layout a looped layer once per pass (`halo/models/introspection/loops.py`), so MFU charges the 48 layer calls.
 - **FSDP2.** A later pass hands each looped layer its messages as an fp32 positional input. The looped layer classes declare it (`_fp32_interlayer_residual`, as Zaya's layer does), so the wrap leaves its forward-input cast off and the messages stay fp32, as on one process. A ZeRO-2 unit never pairs a looped layer with an unlooped one, since its hooks gather at the first layer and reduce after the last (`tests/cpu/parallelism/test_fsdp2_inkling2_loop.py`).
 - **Packing.** The relative-flex kernel and the convolution patches keep each packed document apart on Mini as on Small, and `inkling2_relative_flex` warms Mini's attention classes at load. `tests/cpu/models/test_inkling2_relative_flex.py` and its GPU row run both families.
-- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), CP (the short convolutions), TP and MTP, as on Small, all before the weights load. Routing replay is refused because a replayed selection would need one per pass. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
+- **Refused by name:** PP (`Inkling2LoopTextModel`: each pass restarts from states a stage split does not carry), TP and MTP, as on Small, all before the weights load. Routing replay is refused because a replayed selection would need one per pass. `gradient_checkpointing_plan: auto` refuses it, as an unchecked looped layer keeps one activation set per pass.
 
-Environmental GRPO serves Mini's attention LoRA through [Transformers adapter sync](../infrastructure/rollout-servers.md#transformers). The server keeps the checkpoint it opened; full-weight sync is refused.
+Environmental GRPO, including CP, serves Mini's attention LoRA through [Transformers adapter sync](../infrastructure/rollout-servers.md#transformers). The server keeps the checkpoint it opened; full-weight sync is refused.
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 

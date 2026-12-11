@@ -99,14 +99,14 @@ def _softcapped_swiglu_forward(upstream):
 
 
 def _relative_distance_forward(upstream):
-    """Without a cache, every layer's distance is ``arange(q)[:, None] - arange(q)[None, :]``, which the model builds
+    """Without cached tokens, every layer's distance is ``arange(q)[:, None] - arange(q)[None, :]``, which the model builds
     as two dense int64 ``[q_len, q_len]`` matrices held through the decoder loop (16 GiB at 32,768 tokens) while
     ``inkling2_relative_flex`` reads only their shape. Here it is a zero-stride view of that shape, and the eager bias
     rebuilds the values for its own layer."""
 
     @functools.wraps(upstream)
     def get_relative_distance(inputs_embeds, cache, is_sliding):
-        if cache is not None:
+        if cache is not None and cache.get_seq_length() > 0:
             return upstream(inputs_embeds, cache, is_sliding)
         q_len = inputs_embeds.shape[1]
         return torch.zeros((), dtype=torch.long, device=inputs_embeds.device).expand(q_len, q_len)
@@ -118,10 +118,10 @@ def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
 
-    def forward(self, hidden_states, relative_distance, position_ids):
+    def forward(self, hidden_states, relative_distance, position_ids, *, compact=False):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
         q_len, kv_len = relative_distance.shape[-2:]
-        if not getattr(self, "emits_compact_logits", False) or q_len != kv_len:
+        if not (compact or getattr(self, "emits_compact_logits", False)) or q_len != kv_len:
             if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
                 positions = torch.arange(q_len, device=relative_distance.device)
                 relative_distance = positions[:, None] - positions[None, :]

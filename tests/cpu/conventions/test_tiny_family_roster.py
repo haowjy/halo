@@ -17,6 +17,8 @@ from halo.models.moe.family_specs import find_moe_family_spec, find_moe_family_s
 from halo.weight_sync.registry import resolve_weight_sync_client
 from tests.common import ep_determinism
 from tests.common.equivalence.cp_equivalence import FAMILIES as CP_FAMILIES
+from tests.common.equivalence.cp_equivalence import assert_inkling2_cp_parity
+from tests.common.gloo import run_gloo_ranks
 from tests.common.lora_sync_exactness import parse_row, row_families, syncable_moe_families
 from tests.common.merged_resume_e2e import ADAPTER_MODES, LAYOUTS, merged_resume_parser
 from tests.common.preference_precompute_e2e import DENSE, precompute_resume_parser, world_size
@@ -253,10 +255,12 @@ def test_ring_is_refused_for_its_own_linear_attention_class():
         reject_unsupported_ulysses_model(tiny_family_model(TINY_BAILING_RING_FAMILY), 2)
 
 
-def test_inkling2_cp_is_refused_naming_its_short_convolutions():
-    """Without its own entry the refusal is the generic no-wrapper one, which hides why no wrapper can exist."""
-    with pytest.raises(CPConfigError, match="Inkling2(Dynamic)?ShortConvolution"):
-        reject_unsupported_ulysses_model(tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]), 2)
+def test_inkling2_cp_matches_eager_and_refuses_unsupported_backends():
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"])
+    model.config._attn_implementation = "sdpa"
+    with pytest.raises(CPConfigError, match="Inkling 2 CP requires attn_implementation"):
+        reject_unsupported_ulysses_model(model, 2)
+    run_gloo_ranks(assert_inkling2_cp_parity, 2, "inkling2_text")
 
 
 @pytest.mark.parametrize("suite", CP_SUITES)

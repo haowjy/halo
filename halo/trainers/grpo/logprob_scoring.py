@@ -17,6 +17,7 @@ from trl import GRPOTrainer
 from trl.extras.profiling import profiling_decorator
 
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
+from halo.distributed.context_parallel.inkling2_cp import cp_all_reduce_sum
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
@@ -71,9 +72,11 @@ class CompletionTerm:
     per_token: list[torch.Tensor] = field(default_factory=list)
 
 
-def row_spans_on_device(attention_mask: torch.Tensor, completion_width: int = 0) -> torch.Tensor:
+def row_spans_on_device(
+    attention_mask: torch.Tensor, completion_width: int = 0, *, min_width: int = 2
+) -> torch.Tensor:
     """``[rows, 4]`` int64 on the mask's device, no host sync, with the columns of :class:`RowSpan`: each row's
-    real-token span (a 1-token span is widened by a neighbour so the next-token shift leaves a position), its count in
+    real-token span (by default a 1-token span is widened by a neighbor to leave one predictor), its count in
     the mask's last ``completion_width`` columns, and whether it is malformed (no real token, or a hole in them)."""
     real = attention_mask.detach().bool()
     width = real.size(1)
@@ -82,7 +85,7 @@ def row_spans_on_device(attention_mask: torch.Tensor, completion_width: int = 0)
     hi = torch.where(real, columns + 1, 0).amax(dim=1)
     malformed = real.sum(dim=1) != hi - lo
     completion = real[:, -completion_width:].sum(dim=1) if completion_width > 0 else torch.zeros_like(lo)
-    thin = hi - lo < 2
+    thin = hi - lo < min_width
     widen_left = thin & (lo > 0)
     return torch.stack(
         [
@@ -115,12 +118,12 @@ def host_row_spans(table: torch.Tensor) -> tuple[list[tuple[int, int]], list[int
 
 
 def dense_row_spans(
-    attention_mask: torch.Tensor, completion_width: int = 0
+    attention_mask: torch.Tensor, completion_width: int = 0, *, min_width: int = 2
 ) -> tuple[list[tuple[int, int]], list[int]]:
     """Real-token span ``[lo, hi)`` per row and each row's count in the mask's last ``completion_width`` columns."""
     # One D2H for the whole mask: a per-row read serializes CPU and GPU on every row, which defeats
     # CPU launch-ahead on a path that runs repeatedly per gradient microbatch.
-    table = row_spans_on_device(attention_mask, completion_width).cpu()
+    table = row_spans_on_device(attention_mask, completion_width, min_width=min_width).cpu()
     validate_row_spans(table)
     return host_row_spans(table)
 
@@ -229,8 +232,10 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     def _trains_rows_densely(self) -> bool:
         """Whether the train-mode scoring forwards, the loss pass and its no-grad recompute, take the dense per-row
         path."""
-        return self._use_chunked_grpo_logprobs and rows_forward_densely(
-            self.accelerator.unwrap_model(self.model), self.args.per_device_train_batch_size
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        return self._use_chunked_grpo_logprobs and (
+            find_ulysses_model(unwrapped) is not None
+            or rows_forward_densely(unwrapped, self.args.per_device_train_batch_size)
         )
 
     def _scoring_batch_size(self) -> int:
@@ -371,6 +376,17 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         ``None``. ``vision_inputs`` are a composite's processor tensors for the whole batch."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
+        wrapper = find_ulysses_model(unwrapped_model)
+        if wrapper is not None and wrapper.cp_config.cp_size > 1:
+            if (
+                self._packs_microbatches
+                or self._armed_completion_term is not None
+                or self._armed_candidate_ids is not None
+            ):
+                raise ValueError("CP GRPO scoring supports only unpacked, sampled-token log-probs and entropy.")
+            return self._cp_chunked_completion_logps(
+                wrapper, input_ids, attention_mask, logits_to_keep, compute_entropy, head
+            )
         if self._packs_microbatches and self.model.training:
             if vision_inputs:
                 raise RuntimeError("Packed micro-batches carry no vision inputs; an image batch reached one.")
@@ -512,6 +528,50 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         hidden, widths = self._dense_last_hidden_state(unwrapped_model, input_ids, attention_mask, logits_to_keep)
         return _completion_window(hidden.split(widths), logits_to_keep)
 
+    def _cp_chunked_completion_logps(self, wrapper, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+        """Score completion positions under CP via ``wrapper.forward_hidden_states`` and all-reduce the compact
+        ``[B, logits_to_keep]`` log-probs across CP ranks."""
+        cp_cfg = wrapper.cp_config
+        cp_rank, cp_size, cp_group = cp_cfg.cp_rank, cp_cfg.cp_size, cp_cfg.process_group
+        pad_id = getattr(self, "pad_token_id", None) or 0
+        scale_grad = float(cp_size) if torch.is_grad_enabled() else 1.0
+        spans, _ = dense_row_spans(attention_mask, min_width=1)
+        prompt_end = input_ids.size(1) - logits_to_keep
+        all_logps, all_entropies = [], []
+        for row, (start, end) in enumerate(spans):
+            ids = input_ids[row : row + 1, start:end]
+            mask = attention_mask[row : row + 1, start:end]
+            real_len = end - start
+            chunk_len = max(wrapper.minimum_chunk_length, (real_len + cp_size - 1) // cp_size)
+            padded_len = chunk_len * cp_size
+            pad_right = padded_len - real_len
+            hidden = wrapper.forward_hidden_states(
+                input_ids=F.pad(ids, (0, pad_right), value=pad_id),
+                attention_mask=F.pad(mask, (0, pad_right)),
+                position_ids=torch.arange(padded_len, device=ids.device).unsqueeze(0),
+            )
+            chunk_start = cp_rank * chunk_len
+            # A predictor can own the next rank's first token. Translate it back to the untrimmed completion window.
+            lo = max(chunk_start, prompt_end - start - 1)
+            hi = min(chunk_start + chunk_len, real_len - 1)
+            if hi > lo:
+                h_slice, targets = hidden[:, lo - chunk_start : hi - chunk_start], ids[:, lo + 1 : hi + 1]
+                offset = start + lo + 1 - prompt_end
+            else:
+                # An empty sweep keeps both the backbone and head in the backward schedule.
+                h_slice, targets = hidden[:, :0], ids[:, :0]
+                offset = 0
+            lp, ent = head.logprobs(head.head_inputs(h_slice), targets, self.temperature, compute_entropy)
+            padding = (offset, logits_to_keep - offset - targets.size(1))
+            all_logps.append(F.pad(lp.float(), padding))
+            if compute_entropy:
+                all_entropies.append(F.pad(ent.float(), padding))
+        logps = cp_all_reduce_sum(torch.cat(all_logps), cp_group, scale_grad=scale_grad)
+        entropy = (
+            cp_all_reduce_sum(torch.cat(all_entropies), cp_group, scale_grad=scale_grad) if compute_entropy else None
+        )
+        return logps, entropy, None
+
     def _cp_chunked_logps_impl(self, unwrapped_model, input_ids, attention_mask, labels):
         if labels.shape != input_ids.shape:
             raise ValueError("CP GRPO scoring needs labels aligned with the full input row")
@@ -612,6 +672,8 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
                     f"batches carry images."
                 )
         if not chunked or is_multimodal:
+            if find_ulysses_model(self.accelerator.unwrap_model(model)) is not None:
+                raise ValueError("CP GRPO requires text-only rows and use_chunked_grpo_logprobs: true.")
             # TRL's own dispatch would send a use_liger_kernel run to its chunked head, which skips the
             # family's head transform and the EP capacity scope.
             with self._writable_logits(model), self._capturing_forward_logits(model, logits_to_keep):

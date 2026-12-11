@@ -619,20 +619,20 @@ def test_inkling_recipe_parses_with_its_judges_enabled(tmp_path, monkeypatch):
     config.write_text(re.sub(r"(?m)^  #(?: (?=[- ])|$)", "  ", recipe), encoding="utf-8")
     parsed = parser_for("grpo/environmental.py").parse_yaml_file(str(config))
     assert parsed_field(parsed, "packed_microbatch_tokens") is None
-    assert parsed_field(parsed, "max_train_row_tokens") == 16384
+    assert parsed_field(parsed, "max_train_row_tokens") == 14336
     assert parsed_field(parsed, "gradient_accumulation_steps") == 24
     assert parsed_field(parsed, "prefetch_depth") == 1
     assert parsed_field(parsed, "rollout_actor_budget") == 24
     rollout = next(config for config in parsed if isinstance(config, AsyncRolloutConfig)).get_rollout_config()
-    assert (rollout.max_tokens, rollout.max_episode_tokens) == (8192, 32768)
+    assert (rollout.max_tokens, rollout.max_episode_tokens) == (6144, 32768)
     env = WritingAssistantEnv(**parsed_field(parsed, "environment_kwargs"))
     assert {level: env.reasoning_terms_for_effort(level) for level in ("low", "medium", "high")} == {
         "low": (4000, 0.01),
         "medium": (8000, 0.01),
         "high": (16000, 0.01),
     }
-    assert rollout.request_timeout == 2400
-    assert rollout.episode_timeout == 2400
+    assert rollout.request_timeout == 600
+    assert rollout.episode_timeout == 1800
     judges = {term.name: term for term in parsed_field(parsed, "reward_terms") if term.source == "judge"}
     assert judges.keys() == {"canon", "delivery", "clarity", "request_met"}
     assert judges["canon"].unless == "canon_off"

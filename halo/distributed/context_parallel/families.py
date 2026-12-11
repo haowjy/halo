@@ -9,6 +9,10 @@ from transformers.models.cohere2_moe.modeling_cohere2_moe import rotate_half as 
 from transformers.models.mistral4.modeling_mistral4 import get_llama_4_attn_scale
 
 from halo.distributed.context_parallel.gated_delta import Qwen3_5UlyssesGatedDelta as Qwen3_5UlyssesGatedDelta
+from halo.distributed.context_parallel.inkling2_cp import (
+    Inkling2AllGatherAttentionCP,
+    Inkling2ShortConvCP,
+)
 from halo.distributed.context_parallel.sequence_layer import UlyssesSequenceLayerBase
 from halo.distributed.context_parallel.ulysses_attention import MLAUlyssesAttention, UlyssesAttention
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
@@ -251,5 +255,8 @@ class Qwen3_5MoeUlyssesAttention(Qwen3MoeUlyssesAttention):
         return attn_output * torch.sigmoid(gate)
 
 
-ULYSSES_ATTENTION_MAP = build_class_claim_map(UlyssesAttention, "HF attention class name")
+ULYSSES_ATTENTION_MAP = build_class_claim_map(UlyssesAttention, "HF attention class name") | {
+    name: Inkling2AllGatherAttentionCP for name in Inkling2AllGatherAttentionCP.HF_MODULE_NAMES
+}
 ULYSSES_GATED_DELTA_MAP = build_class_claim_map(UlyssesSequenceLayerBase, "HF sequence-layer class name")
+ULYSSES_AUX_LAYERS_MAP = {name: Inkling2ShortConvCP for name in Inkling2ShortConvCP.HF_MODULE_NAMES}

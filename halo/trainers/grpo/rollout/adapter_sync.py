@@ -25,6 +25,7 @@ from halo.checkpoint.parallel.adapters import gather_adapter_state
 from halo.checkpoint.reading import find_hub_snapshot
 from halo.checkpoint.weights_source import weights_read_at, weights_read_from
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     expert_lora_layers,
     gather_expert_lora_adapters,
@@ -39,6 +40,7 @@ from halo.models.introspection.unwrapping import (
     PEFT_BASE_MODEL_PREFIX,
     base_transformers_model,
     find_peft_model,
+    plain_adapter_key,
     unwrap_framework_wrappers,
 )
 from halo.models.moe.expert_layout import to_w13_w2_expert_adapter
@@ -169,13 +171,21 @@ def _adapted_modules(model: torch.nn.Module) -> dict[str, LoraLayer]:
     return {name: module for name, module in model.named_modules() if isinstance(module, LoraLayer)}
 
 
+def _has_cp_adapter_paths(model: torch.nn.Module) -> bool:
+    peft_model = find_peft_model(model)
+    return peft_model is not None and isinstance(peft_model.get_base_model(), UlyssesModel)
+
+
 def _build_hub_respeller(model: torch.nn.Module) -> Callable[[str], str | None]:
     """Maps a module's path in the live tree to the hub checkpoint's spelling of it, ``None`` where a converter fuses or
     splits its weight, which no adapter can follow."""
     conversions = export_conversions(base_transformers_model(model))
     renamings, converters = reversed_export_transforms(conversions)
+    normalize_cp = _has_cp_adapter_paths(model)
 
     def respell(module_name: str) -> str | None:
+        if normalize_cp:
+            module_name = plain_adapter_key(module_name)
         path = module_name.removeprefix(PEFT_BASE_MODEL_PREFIX)
         if not conversions:
             return path
@@ -283,11 +293,14 @@ def unservable_adapter_reasons(
     if unservable is not None:
         reasons.append(_unservable_module_reason(unservable, model, client_cls))
     respell = _build_hub_respeller(model)
-    unspelled = next((name for name in module_names if respell(name) is None), None)
+    paths = {name: respell(name) for name in module_names}
+    unspelled = next((name for name, path in paths.items() if path is None), None)
     if unspelled is not None:
         reasons.append(
             f"the adapted module {unspelled!r} is fused or split in the hub layout, which no adapter follows"
         )
+    elif len(set(paths.values())) != len(paths):
+        reasons.append("multiple adapted modules map to the same hub path")
     return reasons
 
 
@@ -307,8 +320,9 @@ def _unadaptable_reasons(model: torch.nn.Module, parallelism_config: Parallelism
         ),
         ("pipeline parallelism: adapter state is not stage-aware", parallelism_config.is_pp_mode),
         (
-            "context parallelism: the Ulysses wrapper respells the adapter keys, and the respelling is not validated",
-            parallelism_config.is_cp_mode,
+            "context parallelism: only Ulysses-wrapped PEFT adapters on the Transformers server are validated",
+            parallelism_config.is_cp_mode
+            and not (client_cls.BACKEND_KEY == "transformers" and _has_cp_adapter_paths(model)),
         ),
     ):
         if active:
@@ -383,7 +397,10 @@ def _hub_adapter_state(model: torch.nn.Module, state: dict[str, torch.Tensor]) -
         path = respell(module_name) if marker else None
         if path is None:
             raise ValueError(f"The adapter tensor {key!r} has no hub spelling the engine could load it under.")
-        hub[f"{PEFT_BASE_MODEL_PREFIX}{path}{marker}{leaf}"] = tensor
+        hub_key = f"{PEFT_BASE_MODEL_PREFIX}{path}{marker}{leaf}"
+        if hub_key in hub:
+            raise ValueError(f"Multiple adapter tensors map to {hub_key!r}.")
+        hub[hub_key] = tensor
     return hub
 
 

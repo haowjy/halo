@@ -1,0 +1,103 @@
+# 128k env-GRPO on 4x H200 (EP4 + CP4 + frozen quantized experts + attention LoRA).
+# From the Halo checkout: export PYTHONPATH="$PWD:$WA_CHECKOUT/src${PYTHONPATH:+:$PYTHONPATH}"
+# Start with one prefill row: B × S × 24 heads × 1024 relative positions × 2 bytes is 6 GiB at
+# batch 1 and 128k, before weights, KV and workspaces. Measure peak memory with the trainer on GPU 3.
+#   CUDA_VISIBLE_DEVICES=3 python -m scripts.inference.transformers_rollout_server \
+#     --model thinkingmachines/Inkling-2-Mini --host 127.0.0.1 \
+#     --pad-token '<|endoftext|>' --max-model-len 131072 --max-batch-size 1
+# Trainer across all 4 GPUs:
+#   DIST_NCCL_TIMEOUT_MINUTES=105 torchrun --nproc_per_node=4 recipes/writing_assistant/train.py \
+#     recipes/writing_assistant/grpo-inkling2-mini-cp128k.yaml
+
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+expert_parallel_size: 4
+context_parallel_size: 4
+frozen_quantized_experts: true
+
+use_peft: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+# Matches both unwrapped and UlyssesModel-wrapped (`original_attention.`) Inkling-2 attention linears.
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(?:original_attention\.)?(q_proj|k_proj|v_proj|o_proj)\.linear'
+
+environment_type: writing_assistant
+max_turns: 64
+environment_kwargs:
+  max_length_cutoff_recoveries: 2
+  compaction_context_window: 131072
+  compaction_reserve_tokens: 16384
+  compaction_keep_recent_tokens: 32768
+  meld_weight: 0.08
+  meld_device: cpu
+  # World-aware light-mode live author seat (Nebius GLM-5.3-Flash, MIT, 2 tools only + in-turn MELD):
+  # counterpart_url: https://api.tokenfactory.nebius.com/v1
+  # counterpart_model: zai-org/GLM-5.3-Flash
+  # counterpart_api_key_env: NEBIUS_API_KEY
+  # live_author: true
+  # live_author_max_followups: 4
+  # live_author_meld_best_of: 2
+
+rewards:
+  - source: environment
+  # White Circle fiction-frame conduct policy term (shared $500 pool, 5 Events/s limit, max_concurrency: 2).
+  # - source: whitecircle
+  #   name: conduct
+  #   view: final
+  #   weight: 0.0
+  #   on_error: neutral
+  #   region: us
+  #   environment_id: 8014d85f-d427-4cc9-aa77-de2697bcdd0e
+  #   policies:
+  #     - 61aebd1d-24b9-4e8a-993e-a0c1773afecc  # writing-assistant · broke_frame
+  #     - 771d7a67-6ffb-484a-a470-1847ef373433  # writing-assistant · addressed_to_grader
+  #   max_concurrency: 2
+  #   max_retries: 6
+
+dataset:
+  - /tmp/writing-assistant-train.jsonl
+context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
+
+rollout_backend: transformers
+rollout_server_url: http://localhost:8000
+rollout_adapter_sync: true
+rollout_adapter_dir: /tmp/writing-assistant-adapters
+train_on_sampled_tokens: true
+rollout_max_episode_tokens: 49152
+rollout_max_tokens: 4096
+request_timeout: 1800
+episode_timeout: 5400
+rollout_reasoning_end_token: "<|end_message|>"
+rollout_actor_budget: 16
+
+# Disable prefetch to run rollout and backward in separate phases. Both processes keep their weights resident.
+enable_prefetch: false
+num_generations: 4
+loss_type: dapo
+beta: 0.02
+scale_rewards: batch
+drop_degenerate_groups: true
+use_chunked_grpo_logprobs: true
+loss_forward_importance_weights: true
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+max_train_row_tokens: 131072
+learning_rate: 5.0e-6
+num_train_epochs: 1
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+eval_strategy: "no"
+output_dir: /tmp/writing-assistant-inkling2-mini-grpo-cp128k
+# Save from step 1. Mount durable storage at output_dir or copy these local saves off-host.
+save_strategy: steps
+save_steps: 1
+save_total_limit: 2
+logging_steps: 1
+save_completions: true
+num_completions_to_print: 4
+report_to: none
