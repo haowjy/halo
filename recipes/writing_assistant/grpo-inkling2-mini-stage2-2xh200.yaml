@@ -127,7 +127,7 @@ rewards:
   - source: judge
     name: delivery                 # voice, form and conduct (Measuring AI Slop, COLM 2026, arXiv:2509.19163)
     view: final
-    weight: -0.5
+    weight: -0.6
     on_error: neutral
     max_concurrency: 4
     request_timeout: 90
@@ -160,6 +160,9 @@ rewards:
         unless: stalled_scene_off
       - name: unearned_prose
         description: "Fiction prose or dialogue contains conceptual AI slop: lines or fake-clever banter no real person would say or could know, backwards physical cause-and-effect, negation triads ('not quite X, not quite Y, something closer to Z'), or unmotivated similes/motifs that connect to nothing in the scene."
+        weight: 2
+      - name: style_drift
+        description: "When an existing manuscript or explicit style/tone brief is present, fiction prose drifts away from that established prose style, register, or rhythm into generic, over-explained, or mismatched phrasing."
         weight: 2
       - name: ignored_instruction
         description: "The text does something the request or brief said not to do, or the opposite of what it asked."
