@@ -11,9 +11,36 @@ os.environ.setdefault("HALO_DATASET_NUM_PROC", "1")
 
 from transformers import TrainerCallback, TrainerControl, TrainerState, TrainingArguments
 
+from halo.checkpoint.parallel.adapters import restore_adapters
 from halo.entrypoints.script import with_distributed_teardown
 from recipes.writing_assistant.env import register_writing_assistant
 from scripts.training.grpo.environmental import main
+
+
+class WarmStartAdapterCallback(TrainerCallback):
+    """Warm-start LoRA adapter weights from a prior stage checkpoint when WA_INIT_ADAPTER_DIR is set."""
+
+    def __init__(self) -> None:
+        self._loaded = False
+
+    def on_train_begin(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        model=None,
+        **kwargs,
+    ) -> None:
+        init_dir = os.environ.get("WA_INIT_ADAPTER_DIR", "").strip()
+        if not init_dir or self._loaded or model is None:
+            return
+        if state.global_step > 0:
+            self._loaded = True
+            return
+        loaded = restore_adapters(init_dir, model, is_cp_mode=True)
+        self._loaded = True
+        if state.is_world_process_zero:
+            print(f"[WarmStartAdapterCallback] Loaded Stage-1 LoRA adapter from {loaded}", flush=True)
 
 
 class MetricsJsonlCallback(TrainerCallback):
@@ -40,4 +67,4 @@ class MetricsJsonlCallback(TrainerCallback):
 
 if __name__ == "__main__":
     register_writing_assistant(training=True)
-    with_distributed_teardown(main)(extra_callbacks=(MetricsJsonlCallback(),))
+    with_distributed_teardown(main)(extra_callbacks=(WarmStartAdapterCallback(), MetricsJsonlCallback()))
