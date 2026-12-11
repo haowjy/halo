@@ -66,12 +66,16 @@ def _write_effective_config(
     dataset: str | None = None,
     colocated_single_gpu: bool = False,
     trainer_nproc: int = 1,
+    rollout_server_urls: list[str] | None = None,
 ) -> Path:
     """Write a job-scoped YAML config with resolved model_name_or_path and optional overrides."""
     effective = dict(cfg)
     effective["model_name_or_path"] = resolved_model
     if dataset is not None:
         effective["dataset"] = [dataset]
+    if rollout_server_urls and len(rollout_server_urls) > 1:
+        effective.pop("rollout_server_url", None)
+        effective["rollout_server_configs"] = [{"url": url} for url in rollout_server_urls]
     if colocated_single_gpu:
         effective["enable_prefetch"] = False
         effective["colocated_rollout_sleep"] = True
@@ -500,6 +504,36 @@ def run_job(args: argparse.Namespace) -> int:
     if args.colocated_single_gpu and args.trainer_nproc > 1:
         raise ValueError("--colocated-single-gpu cannot be combined with --trainer-nproc > 1")
 
+    colocated_sleep = args.colocated_single_gpu or args.trainer_nproc > 1
+    if args.colocated_single_gpu:
+        trainer_gpu = "0"
+        rollout_gpus = ["0"]
+    elif args.trainer_nproc > 1:
+        trainer_gpu = ",".join(str(i) for i in range(args.trainer_nproc))
+        if args.rollout_gpus:
+            rollout_gpus = [g.strip() for g in args.rollout_gpus.split(",") if g.strip()]
+        else:
+            rollout_gpus = [str(args.trainer_nproc - 1)]
+    else:
+        trainer_gpu = str(args.trainer_gpu)
+        if args.rollout_gpus:
+            rollout_gpus = [g.strip() for g in args.rollout_gpus.split(",") if g.strip()]
+        else:
+            rollout_gpus = [str(args.rollout_gpu)]
+
+    pad_token = args.pad_token if args.pad_token is not None else cfg.get("pad_token")
+    rollout_url = args.rollout_server_url or cfg.get("rollout_server_url") or "http://127.0.0.1:8000"
+    host, base_port = _parse_server_host_port(rollout_url)
+
+    log_dir = output_dir / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    server_specs: list[tuple[str, int, str, Path]] = []
+    for idx, gpu_id in enumerate(rollout_gpus):
+        s_port = base_port + idx
+        s_url = f"http://{host}:{s_port}"
+        s_log = log_dir / ("rollout_server.log" if len(rollout_gpus) == 1 else f"rollout_server_gpu{gpu_id}.log")
+        server_specs.append((gpu_id, s_port, s_url, s_log))
+
     effective_config_path = _write_effective_config(
         cfg,
         output_dir,
@@ -507,26 +541,8 @@ def run_job(args: argparse.Namespace) -> int:
         dataset=args.dataset,
         colocated_single_gpu=args.colocated_single_gpu,
         trainer_nproc=args.trainer_nproc,
+        rollout_server_urls=[url for _, _, url, _ in server_specs] if len(server_specs) > 1 else None,
     )
-    colocated_sleep = args.colocated_single_gpu or args.trainer_nproc > 1
-    if args.colocated_single_gpu:
-        trainer_gpu = "0"
-        rollout_gpu = "0"
-    elif args.trainer_nproc > 1:
-        trainer_gpu = ",".join(str(i) for i in range(args.trainer_nproc))
-        rollout_gpu = str(args.trainer_nproc - 1)
-    else:
-        trainer_gpu = str(args.trainer_gpu)
-        rollout_gpu = str(args.rollout_gpu)
-
-    pad_token = args.pad_token if args.pad_token is not None else cfg.get("pad_token")
-    rollout_url = args.rollout_server_url or cfg.get("rollout_server_url") or "http://127.0.0.1:8000"
-    host, port = _parse_server_host_port(rollout_url)
-    health_url = f"http://{host}:{port}/health"
-
-    log_dir = output_dir / "log"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    server_log_path = log_dir / "rollout_server.log"
     trainer_log_path = log_dir / "trainer.log"
     telemetry_csv_path = log_dir / "gpu_telemetry.csv"
 
@@ -536,7 +552,7 @@ def run_job(args: argparse.Namespace) -> int:
         zero_gpu_kill_seconds=args.zero_gpu_kill_seconds,
         startup_grace_s=args.startup_grace_s,
     )
-    server_proc: subprocess.Popen[Any] | None = None
+    server_procs: list[tuple[str, str, Path, subprocess.Popen[Any]]] = []
     trainer_proc: subprocess.Popen[Any] | None = None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
@@ -546,33 +562,35 @@ def run_job(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    server_cmd = [
-        sys.executable,
-        "-m",
-        "scripts.inference.transformers_rollout_server",
-        "--model",
-        str(model),
-        "--host",
-        host,
-        "--port",
-        str(port),
-        "--max-batch-size",
-        str(args.max_batch_size),
-        "--batch-wait-ms",
-        str(args.batch_wait_ms),
-        "--experts-implementation",
-        str(args.experts_implementation),
-    ]
-    if pad_token:
-        server_cmd.extend(["--pad-token", str(pad_token)])
-    if args.compile_decode:
-        server_cmd.append("--compile-decode")
-        if colocated_sleep:
-            server_cmd.append("--require-compile-decode")
-    if args.compile_decode_buckets:
-        server_cmd.extend(["--compile-decode-buckets", *(str(b) for b in args.compile_decode_buckets)])
-    if args.max_model_len is not None:
-        server_cmd.extend(["--max-model-len", str(args.max_model_len)])
+    def _build_server_cmd(s_port: int) -> list[str]:
+        cmd = [
+            sys.executable,
+            "-m",
+            "scripts.inference.transformers_rollout_server",
+            "--model",
+            str(model),
+            "--host",
+            host,
+            "--port",
+            str(s_port),
+            "--max-batch-size",
+            str(args.max_batch_size),
+            "--batch-wait-ms",
+            str(args.batch_wait_ms),
+            "--experts-implementation",
+            str(args.experts_implementation),
+        ]
+        if pad_token:
+            cmd.extend(["--pad-token", str(pad_token)])
+        if args.compile_decode:
+            cmd.append("--compile-decode")
+            if colocated_sleep:
+                cmd.append("--require-compile-decode")
+        if args.compile_decode_buckets:
+            cmd.extend(["--compile-decode-buckets", *(str(b) for b in args.compile_decode_buckets)])
+        if args.max_model_len is not None:
+            cmd.extend(["--max-model-len", str(args.max_model_len)])
+        return cmd
 
     has_output_dir = any(arg == "--output_dir" or arg.startswith("--output_dir=") for arg in args.train_args)
     train_args = list(args.train_args)
@@ -609,13 +627,10 @@ def run_job(args: argparse.Namespace) -> int:
             *train_args,
         ]
 
-    server_env = os.environ.copy()
-    server_env["CUDA_VISIBLE_DEVICES"] = rollout_gpu
     trainer_env = os.environ.copy()
     trainer_env["CUDA_VISIBLE_DEVICES"] = trainer_gpu
     if colocated_sleep:
         # Allow cuMemUnmap to release 50 GB weight segments on /sleep and trainer offload even if a small tensor remains.
-        server_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         trainer_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     trainer_env.setdefault("DIST_NCCL_TIMEOUT_MINUTES", str(args.nccl_timeout_minutes))
     trainer_env.setdefault("HALO_DATASET_NUM_PROC", "1")
@@ -624,80 +639,104 @@ def run_job(args: argparse.Namespace) -> int:
         trainer_env["WA_SNAPSHOT_DIR"] = str(args.snapshot_dir)
 
     rc = 1
-    server_base_url = f"http://{host}:{port}"
     trainer_log_offset = trainer_log_path.stat().st_size if trainer_log_path.exists() else 0
     log_streamer = _LogStreamer(trainer_log_path, start_offset=trainer_log_offset)
+    log_handles: list[Any] = []
     try:
         telemetry.start()
-        print(f"[run_hf_job] Starting rollout server on GPU {rollout_gpu}: {' '.join(server_cmd)}", flush=True)  # noqa: T201
-        with server_log_path.open("ab") as server_log_handle:
-            server_proc = subprocess.Popen(  # noqa: S603 - controlled argv
-                server_cmd,
-                env=server_env,
-                stdout=server_log_handle,
+        for gpu_id, s_port, s_url, s_log in server_specs:
+            s_cmd = _build_server_cmd(s_port)
+            s_env = os.environ.copy()
+            s_env["CUDA_VISIBLE_DEVICES"] = gpu_id
+            if colocated_sleep:
+                s_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+            print(f"[run_hf_job] Starting rollout server on GPU {gpu_id} ({s_url}): {' '.join(s_cmd)}", flush=True)  # noqa: T201
+            fh = s_log.open("ab")
+            log_handles.append(fh)
+            proc = subprocess.Popen(  # noqa: S603 - controlled argv
+                s_cmd,
+                env=s_env,
+                stdout=fh,
                 stderr=subprocess.STDOUT,
             )
-            _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
-            if colocated_sleep:
+            server_procs.append((gpu_id, s_url, s_log, proc))
+
+        for gpu_id, s_url, s_log, proc in server_procs:
+            _wait_for_health(f"{s_url}/health", proc, s_log, timeout_s=args.health_timeout_s)
+        if colocated_sleep:
+            for gpu_id, s_url, _s_log, _proc in server_procs:
                 print(  # noqa: T201
-                    f"[run_hf_job] Sleeping colocated rollout server before starting trainer ({server_base_url}/sleep)",
+                    f"[run_hf_job] Sleeping colocated rollout server on GPU {gpu_id} before starting trainer ({s_url}/sleep)",
                     flush=True,
                 )
-                _post_json(f"{server_base_url}/sleep", {"level": 1}, timeout_s=120.0)
+                _post_json(f"{s_url}/sleep", {"level": 1}, timeout_s=120.0)
 
-            print(f"[run_hf_job] Starting trainer on GPU {trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
-            with trainer_log_path.open("ab") as trainer_log_handle:
-                trainer_proc = subprocess.Popen(  # noqa: S603 - controlled argv
-                    trainer_cmd,
-                    env=trainer_env,
-                    stdout=trainer_log_handle,
-                    stderr=subprocess.STDOUT,
+        print(f"[run_hf_job] Starting trainer on GPU {trainer_gpu}: {' '.join(trainer_cmd)}", flush=True)  # noqa: T201
+        with trainer_log_path.open("ab") as trainer_log_handle:
+            trainer_proc = subprocess.Popen(  # noqa: S603 - controlled argv
+                trainer_cmd,
+                env=trainer_env,
+                stdout=trainer_log_handle,
+                stderr=subprocess.STDOUT,
+            )
+            log_streamer.start()
+            telemetry.watchdog_armed.set()
+            while True:
+                rc_poll = trainer_proc.poll()
+                if rc_poll is not None:
+                    rc = rc_poll
+                    break
+                dead_server = next(
+                    ((g, u, lp, p) for g, u, lp, p in server_procs if p.poll() is not None),
+                    None,
                 )
-                log_streamer.start()
-                telemetry.watchdog_armed.set()
-                while True:
-                    rc_poll = trainer_proc.poll()
-                    if rc_poll is not None:
-                        rc = rc_poll
-                        break
-                    if server_proc.poll() is not None:
-                        print(  # noqa: T201
-                            f"[run_hf_job] Rollout server exited unexpectedly (rc={server_proc.returncode}).\n"
-                            f"--- rollout server log tail ---\n{_tail_file(server_log_path)}\n"
-                            f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}",
-                            flush=True,
-                        )
-                        _terminate_process(trainer_proc, "trainer")
-                        rc = 1
-                        break
-                    if telemetry.watchdog_triggered.is_set():
-                        print(  # noqa: T201
-                            "[run_hf_job] Hang watchdog firing — dumping log tails before termination.\n"
-                            f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}\n"
-                            f"--- rollout server log tail ---\n{_tail_file(server_log_path)}",
-                            flush=True,
-                        )
-                        _terminate_process(trainer_proc, "trainer")
-                        rc = 124
-                        break
-                    time.sleep(2.0)
-            log_streamer.stop()
-            telemetry.watchdog_armed.clear()
-            _log_output_dir_summary(output_dir)
-            if rc == 0 and args.verify_adapter:
-                adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
-                if server_proc.poll() is None:
-                    verify_adapter_via_server(
-                        server_base_url,
-                        adapter_dir,
-                        wake_first=colocated_sleep,
+                if dead_server is not None:
+                    d_gpu, d_url, d_log, d_proc = dead_server
+                    print(  # noqa: T201
+                        f"[run_hf_job] Rollout server on GPU {d_gpu} ({d_url}) exited unexpectedly (rc={d_proc.returncode}).\n"
+                        f"--- rollout server log tail ---\n{_tail_file(d_log)}\n"
+                        f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}",
+                        flush=True,
                     )
-                else:
-                    verify_adapter(model, adapter_dir, device=args.verify_device)
+                    _terminate_process(trainer_proc, "trainer")
+                    rc = 1
+                    break
+                if telemetry.watchdog_triggered.is_set():
+                    first_log = server_procs[0][2] if server_procs else log_dir / "rollout_server.log"
+                    print(  # noqa: T201
+                        "[run_hf_job] Hang watchdog firing — dumping log tails before termination.\n"
+                        f"--- trainer log tail ---\n{_tail_file(trainer_log_path)}\n"
+                        f"--- rollout server log tail ---\n{_tail_file(first_log)}",
+                        flush=True,
+                    )
+                    _terminate_process(trainer_proc, "trainer")
+                    rc = 124
+                    break
+                time.sleep(2.0)
+        log_streamer.stop()
+        telemetry.watchdog_armed.clear()
+        _log_output_dir_summary(output_dir)
+        if rc == 0 and args.verify_adapter:
+            adapter_dir = args.adapter_dir or find_latest_adapter_dir(output_dir)
+            live_srv = next(((u, p) for _, u, _, p in server_procs if p.poll() is None), None)
+            if live_srv is not None:
+                verify_adapter_via_server(
+                    live_srv[0],
+                    adapter_dir,
+                    wake_first=colocated_sleep,
+                )
+            else:
+                verify_adapter(model, adapter_dir, device=args.verify_device)
     finally:
         log_streamer.stop()
         _terminate_process(trainer_proc, "trainer")
-        _terminate_process(server_proc, "rollout_server")
+        for gpu_id, _s_url, _s_log, proc in server_procs:
+            _terminate_process(proc, f"rollout_server_gpu{gpu_id}")
+        for fh in log_handles:
+            try:
+                fh.close()
+            except OSError:
+                pass
         telemetry.stop()
 
     if rc != 0:
@@ -719,7 +758,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, help="Override output_dir from config.")
     parser.add_argument("--rollout-server-url", help="Override rollout_server_url from config.")
     parser.add_argument("--trainer-gpu", default="0", help="CUDA_VISIBLE_DEVICES for the trainer (default: 0).")
-    parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for the rollout server (default: 1).")
+    parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for a single rollout server (default: 1).")
+    parser.add_argument(
+        "--rollout-gpus",
+        default=None,
+        help="Optional comma-separated GPU IDs to launch one colocated rollout server per GPU (e.g. '0,1' on ports base, base+1).",
+    )
     parser.add_argument(
         "--trainer-nproc",
         type=int,
