@@ -65,6 +65,7 @@ def _write_effective_config(
     resolved_model: str,
     dataset: str | None = None,
     colocated_single_gpu: bool = False,
+    trainer_nproc: int = 1,
 ) -> Path:
     """Write a job-scoped YAML config with resolved model_name_or_path and optional overrides."""
     effective = dict(cfg)
@@ -74,6 +75,12 @@ def _write_effective_config(
     if colocated_single_gpu:
         effective["enable_prefetch"] = False
         effective["colocated_rollout_sleep"] = True
+        if int(effective.get("prefetch_depth", 1)) > 1:
+            effective["prefetch_depth"] = 1
+    elif trainer_nproc > 1:
+        effective["enable_prefetch"] = False
+        effective["colocated_rollout_sleep"] = True
+        effective["colocated_offload_trainer"] = False
         if int(effective.get("prefetch_depth", 1)) > 1:
             effective["prefetch_depth"] = 1
     config_path = output_dir / "log" / "effective_config.yaml"
@@ -488,15 +495,29 @@ def run_job(args: argparse.Namespace) -> int:
         verify_adapter(model, adapter_dir, device=args.verify_device)
         return 0
 
+    if args.trainer_nproc < 1:
+        raise ValueError(f"--trainer-nproc must be >= 1 (got {args.trainer_nproc})")
+    if args.colocated_single_gpu and args.trainer_nproc > 1:
+        raise ValueError("--colocated-single-gpu cannot be combined with --trainer-nproc > 1")
+
     effective_config_path = _write_effective_config(
         cfg,
         output_dir,
         resolved_model=model,
         dataset=args.dataset,
         colocated_single_gpu=args.colocated_single_gpu,
+        trainer_nproc=args.trainer_nproc,
     )
-    trainer_gpu = "0" if args.colocated_single_gpu else str(args.trainer_gpu)
-    rollout_gpu = "0" if args.colocated_single_gpu else str(args.rollout_gpu)
+    colocated_sleep = args.colocated_single_gpu or args.trainer_nproc > 1
+    if args.colocated_single_gpu:
+        trainer_gpu = "0"
+        rollout_gpu = "0"
+    elif args.trainer_nproc > 1:
+        trainer_gpu = ",".join(str(i) for i in range(args.trainer_nproc))
+        rollout_gpu = str(args.trainer_nproc - 1)
+    else:
+        trainer_gpu = str(args.trainer_gpu)
+        rollout_gpu = str(args.rollout_gpu)
 
     pad_token = args.pad_token if args.pad_token is not None else cfg.get("pad_token")
     rollout_url = args.rollout_server_url or cfg.get("rollout_server_url") or "http://127.0.0.1:8000"
@@ -546,7 +567,7 @@ def run_job(args: argparse.Namespace) -> int:
         server_cmd.extend(["--pad-token", str(pad_token)])
     if args.compile_decode:
         server_cmd.append("--compile-decode")
-        if args.colocated_single_gpu:
+        if colocated_sleep:
             server_cmd.append("--require-compile-decode")
     if args.compile_decode_buckets:
         server_cmd.extend(["--compile-decode-buckets", *(str(b) for b in args.compile_decode_buckets)])
@@ -568,19 +589,31 @@ def run_job(args: argparse.Namespace) -> int:
         )
         train_args.append("--resume_from_checkpoint=True")
 
-    trainer_cmd = [
-        sys.executable,
-        "-m",
-        "recipes.writing_assistant.train",
-        str(effective_config_path),
-        *train_args,
-    ]
+    if args.trainer_nproc > 1:
+        torchrun_bin = Path(sys.executable).with_name("torchrun")
+        trainer_cmd = [
+            str(torchrun_bin) if torchrun_bin.exists() else "torchrun",
+            f"--nproc_per_node={args.trainer_nproc}",
+            "--standalone",
+            "-m",
+            "recipes.writing_assistant.train",
+            str(effective_config_path),
+            *train_args,
+        ]
+    else:
+        trainer_cmd = [
+            sys.executable,
+            "-m",
+            "recipes.writing_assistant.train",
+            str(effective_config_path),
+            *train_args,
+        ]
 
     server_env = os.environ.copy()
     server_env["CUDA_VISIBLE_DEVICES"] = rollout_gpu
     trainer_env = os.environ.copy()
     trainer_env["CUDA_VISIBLE_DEVICES"] = trainer_gpu
-    if args.colocated_single_gpu:
+    if colocated_sleep:
         # Allow cuMemUnmap to release 50 GB weight segments on /sleep and trainer offload even if a small tensor remains.
         server_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         trainer_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -605,7 +638,7 @@ def run_job(args: argparse.Namespace) -> int:
                 stderr=subprocess.STDOUT,
             )
             _wait_for_health(health_url, server_proc, server_log_path, timeout_s=args.health_timeout_s)
-            if args.colocated_single_gpu:
+            if colocated_sleep:
                 print(  # noqa: T201
                     f"[run_hf_job] Sleeping colocated rollout server before starting trainer ({server_base_url}/sleep)",
                     flush=True,
@@ -657,7 +690,7 @@ def run_job(args: argparse.Namespace) -> int:
                     verify_adapter_via_server(
                         server_base_url,
                         adapter_dir,
-                        wake_first=args.colocated_single_gpu,
+                        wake_first=colocated_sleep,
                     )
                 else:
                     verify_adapter(model, adapter_dir, device=args.verify_device)
@@ -687,6 +720,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rollout-server-url", help="Override rollout_server_url from config.")
     parser.add_argument("--trainer-gpu", default="0", help="CUDA_VISIBLE_DEVICES for the trainer (default: 0).")
     parser.add_argument("--rollout-gpu", default="1", help="CUDA_VISIBLE_DEVICES for the rollout server (default: 1).")
+    parser.add_argument(
+        "--trainer-nproc",
+        type=int,
+        default=1,
+        help=(
+            "Number of trainer GPUs/processes (default: 1). When > 1, launches the trainer via "
+            "`torchrun --nproc_per_node=N --standalone -m recipes.writing_assistant.train` on GPUs 0..N-1 "
+            "with the rollout server colocated on GPU N-1 (with /sleep before torchrun and /wake before --verify-adapter)."
+        ),
+    )
     parser.add_argument(
         "--colocated-single-gpu",
         action="store_true",

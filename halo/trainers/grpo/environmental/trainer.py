@@ -369,7 +369,9 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         has no forward to consume it."""
         if self._is_noop_slot(model, inputs):
             return self._noop_loss()
-        if self._colocated_rollout_sleep_active and self._trainer_model_offloaded:
+        if self._colocated_rollout_sleep_active and (
+            self._colocated_rollout_prepared or self._trainer_model_offloaded
+        ):
             self._finish_colocated_rollout()
         if self._routing_injector is not None and model.training and isinstance(inputs, dict):
             self._arm_loss_forward_replay(inputs)

@@ -103,8 +103,9 @@ class AsyncRolloutMixin:
     _adapter_sync: AdapterSync | None = None
     # ``False`` for an adapter-synced policy over a base no push carries, which forms no weight-sync group.
     _pushes_base = True
-    # Colocated single-GPU sleep/wake state (active only when colocated_rollout_sleep=True and backend='transformers').
+    # Colocated sleep/wake state (active only when colocated_rollout_sleep=True and backend='transformers').
     _colocated_rollout_asleep: bool = False
+    _colocated_rollout_prepared: bool = False
     _trainer_model_offloaded: bool = False
     _trainer_model_device: torch.device | None = None
 
@@ -139,6 +140,7 @@ class AsyncRolloutMixin:
         self._rollout_start_callback = None
         self._rollout_generation_started = False
         self._colocated_rollout_asleep = False
+        self._colocated_rollout_prepared = False
         self._trainer_model_offloaded = False
         self._trainer_model_device = None
 
@@ -148,6 +150,10 @@ class AsyncRolloutMixin:
             self.async_config.colocated_rollout_sleep
             and self.async_config.rollout_backend == TRANSFORMERS_BACKEND
         )
+
+    @property
+    def _colocated_offload_trainer_active(self) -> bool:
+        return self.async_config.colocated_offload_trainer and get_global_world_size() == 1
 
     def _resolve_trainer_model_device(self) -> torch.device:
         if hasattr(self, "accelerator") and getattr(self.accelerator, "device", None) is not None:
@@ -222,22 +228,25 @@ class AsyncRolloutMixin:
         rank0_verdict(send_all, f"Colocated rollout server POST {endpoint}")
 
     def _prepare_colocated_rollout(self) -> None:
-        """COLLECTIVE. Offload trainer weights and wake rollout servers before adapter sync or rollout collection."""
+        """COLLECTIVE. Optionally offload trainer weights and wake rollout servers before adapter sync or rollouts."""
         if not self._colocated_rollout_sleep_active:
             return
-        if self._trainer_model_offloaded and not self._colocated_rollout_asleep:
+        if self._colocated_rollout_prepared:
             return
-        self._offload_trainer_model()
+        if self._colocated_offload_trainer_active:
+            self._offload_trainer_model()
         self._post_rollout_power("/wake")
         self._colocated_rollout_asleep = False
+        self._colocated_rollout_prepared = True
 
     def _finish_colocated_rollout(self) -> None:
-        """COLLECTIVE. Sleep rollout servers and reload trainer weights onto the training device."""
+        """COLLECTIVE. Sleep rollout servers and reload trainer weights onto the training device if offloaded."""
         if not self._colocated_rollout_sleep_active:
             return
         if not self._colocated_rollout_asleep:
             self._post_rollout_power("/sleep", payload={"level": 1, "abort_inflight": True})
             self._colocated_rollout_asleep = True
+        self._colocated_rollout_prepared = False
         self._reload_trainer_model()
 
     def _reset_prefetch_queues(self) -> None:
@@ -794,7 +803,7 @@ class AsyncRolloutMixin:
 
         if self._adapter_sync is not None:
             self._adapter_sync.reset()
-        if self._trainer_model_offloaded:
+        if self._colocated_rollout_prepared or self._trainer_model_offloaded:
             can_reload = True
             if self._colocated_rollout_sleep_active and not self._colocated_rollout_asleep:
                 try:
@@ -803,6 +812,7 @@ class AsyncRolloutMixin:
                 except Exception as exc:  # teardown must not mask the run's own outcome
                     logger.warning(f"Error sleeping colocated rollout server during cleanup: {exc}")
                     can_reload = False
+            self._colocated_rollout_prepared = False
             if can_reload:
                 self._reload_trainer_model()
 

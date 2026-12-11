@@ -19,8 +19,9 @@
 # - Training peak at max_train_row_tokens=32768 (16384 local/GPU): ~13 + ~82 + ~2.65 (sleeping server)
 #   ~= ~98 GiB/GPU (~43 GiB headroom). At 49152 (24576 local/GPU): ~13 + ~123 + ~2.65 ~= ~139 GiB/GPU
 #   (razor-thin headroom; bump from 32768 only after measuring live telemetry on the 5-min smoke probe).
-# - Rollout phase on GPU 1: ~13 GiB trainer static (even without offload) + ~53 GiB bf16 server weights
-#   + ~10-18 GiB KV/prefill buffer (48k context) ~= ~76-84 GiB/GPU.
+# - Rollout phase on GPU 1: ~13 GiB trainer static (colocated_offload_trainer: false) + ~53 GiB bf16 server weights
+#   + ~26.5 GiB KV cache at B=16, 49152 (8 full-attention layers + 40 SWA layers from the 3-pass loop)
+#   ~= ~92.5 GiB/GPU (~48.5 GiB headroom for prefill/decode workspaces).
 
 model_name_or_path: thinkingmachines/Inkling-2-Mini
 pad_token: "<|endoftext|>"
@@ -57,10 +58,6 @@ environment_kwargs:
       reasoning_price: 0.01
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
-  compaction_reserve_tokens: 0
-  compaction_keep_recent_tokens: 8192
-  compaction_reply_budget: 4096
-  compaction_mode: policy
   # Small capped CPU MELD (odeveloper/meld, MIT) hinge penalty on creative prose tasks
   # (<= 0.08, capped at logit <= 0 / p_ai <= 0.5, gated on clean completion; ~7-8s/ep on CPU).
   meld_weight: 0.08
@@ -168,6 +165,9 @@ rewards:
       - name: summary_for_scene
         description: "Where a scene was asked for, the text summarises or lists events instead of showing them happen."
         unless: summary_for_scene_off
+      - name: stalled_scene
+        description: "A requested fiction scene spins its wheels: it ends without a meaningful shift in tension, power, decision, revelation, or hook."
+        unless: stalled_scene_off
       - name: ignored_instruction
         description: "The text does something the request or brief said not to do, or the opposite of what it asked."
         weight: 2
@@ -185,6 +185,7 @@ rewards:
     view: final
     weight: -0.25
     on_error: neutral
+    unless: clarity_off
     max_concurrency: 4
     request_timeout: 90
     reasoning_effort: low
@@ -230,13 +231,15 @@ rewards:
           lines and changed files. Grade stated and clearly implied world or author constraints,
           but never mark a question no solely because [subject] broke an arbitrary formatting
           rule (such as "dialogue only, no stage directions") that only appears in hidden
-          reference_notes, or because of scripted NPCs' missing lines or speaker-tag bugs.
+          reference_notes, omitted an unrequested filename citation, or because of scripted
+          NPCs' missing lines or speaker-tag bugs. A question about something the author or
+          another character never raised or did counts as yes; never grade non-subject behaviour.
           Score 1 if any answer is no, otherwise 0.
 
 dataset:
   - /tmp/writing-assistant-stage2-train.jsonl
 shuffle_dataset: false
-context_fields: [task, files, file_revs, file_acl, kind, world, situation_id, split, initial_state, origin]
+context_fields: [task, files, file_revs, file_acl, kind, world, task_id, split, initial_state, origin]
 
 rollout_backend: transformers
 rollout_server_url: http://localhost:8000
@@ -254,8 +257,10 @@ rollout_actor_budget: 16
 
 # Colocated 2xH200: disable prefetch so rollout and backward never compete on GPU 1;
 # rollout server sleeps during backward to free ~53 GiB for 32k-48k CP=2 activations.
+# Keep sharded EP=2 frozen quantized trainer weights resident (~13 GiB/GPU) rather than offloading DTensor shards.
 enable_prefetch: false
 colocated_rollout_sleep: true
+colocated_offload_trainer: false
 num_generations: 4
 loss_type: dapo
 # Small KL anchor (0 extra VRAM under PEFT) to prevent Attention Amnesia on full-attention layers 5/11/17/23 (#42).

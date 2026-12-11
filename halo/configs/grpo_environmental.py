@@ -489,10 +489,18 @@ class AsyncRolloutConfig(
     colocated_rollout_sleep: bool = field(
         default=False,
         metadata={
-            "help": "Colocated single-GPU rollout/trainer time-sharing for rollout_backend='transformers': "
-            "offload the trainer model to CPU and wake the rollout server (POST /wake) before adapter sync "
+            "help": "Colocated rollout/trainer time-sharing for rollout_backend='transformers': "
+            "optionally offload the trainer model to CPU and wake the rollout server (POST /wake) before adapter sync "
             "and rollout generation, then sleep the rollout server (POST /sleep) and reload the trainer "
             "model to CUDA before training. Mutually exclusive with enable_prefetch."
+        },
+    )
+    colocated_offload_trainer: bool = field(
+        default=True,
+        metadata={
+            "help": "When colocated_rollout_sleep=True, offload the trainer model to CPU during rollout phases and "
+            "reload it before backward. Set false (or run with world_size > 1 / FSDP2) to sleep/wake only the "
+            "rollout server while keeping sharded trainer weights resident on GPU."
         },
     )
     model_name: str | None = field(
