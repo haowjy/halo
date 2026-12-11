@@ -212,7 +212,7 @@ def build_author_system_prompt(
         task_payload,
         style_key=episode.task_id,
         end_instruction=(
-            "Use the message tool to reply to the co-writer, or call conversation_end once your request is satisfied."
+            "Use the message tool to reply to the co-writer, or call conversation_end once you have what you need and the conversation reaches a natural pause."
         ),
     )
     sections: list[str] = [brief]
