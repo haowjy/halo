@@ -20,6 +20,109 @@ logger = logging.getLogger(__name__)
 
 LIVE_AUTHOR_CAST = "live_author"
 
+RP_POV_THIRD_PERSON_CHAR = "third_person_char"
+RP_POV_BOTH_THIRD = "both_third"
+RP_POV_FIRST_PERSON_CHAR = "first_person_char"
+RP_POV_SECOND_PERSON_GM = "second_person_gm"
+RP_POV_MODES: tuple[str, ...] = (
+    RP_POV_THIRD_PERSON_CHAR,
+    RP_POV_BOTH_THIRD,
+    RP_POV_FIRST_PERSON_CHAR,
+    RP_POV_SECOND_PERSON_GM,
+)
+RP_POV_DEFAULT_WEIGHTS: dict[str, float] = {
+    RP_POV_THIRD_PERSON_CHAR: 0.60,
+    RP_POV_BOTH_THIRD: 0.20,
+    RP_POV_FIRST_PERSON_CHAR: 0.10,
+    RP_POV_SECOND_PERSON_GM: 0.10,
+}
+
+
+def normalize_rp_pov(raw: Any) -> str | None:
+    """Validate and return a canonical RP POV mode, or None when unset."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    mode = raw.strip()
+    if mode not in RP_POV_MODES:
+        raise ValueError(f"Unknown rp_pov {mode!r}; expected one of {RP_POV_MODES}")
+    return mode
+
+
+def rp_subject_pov_instruction(rp_pov: str, *, char_name: str, partner_name: str) -> str:
+    """Return the explicit subject framing/POV and no-impersonation rule for a roleplay brief."""
+    mode = normalize_rp_pov(rp_pov)
+    if mode == RP_POV_THIRD_PERSON_CHAR:
+        return (
+            f"Roleplay framing (3rd-person limited): Write {char_name}'s narration, actions, dialogue, and limited "
+            f'thoughts strictly in 3rd-person limited ("{char_name} sets the ledger down...") and address '
+            f'{partner_name} as "you". Keep a consistent tense and POV throughout every reply. Never write, speak, '
+            f"or decide {partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). Act only on "
+            f"what {char_name} directly knows or has witnessed—never act on hidden lore or {partner_name}'s unspoken "
+            "thoughts."
+        )
+    if mode == RP_POV_BOTH_THIRD:
+        return (
+            f"Roleplay framing (both-3rd novel-style): Write {char_name}'s narration, actions, dialogue, and limited "
+            f'internal perspective strictly in 3rd-person limited ("{char_name} studies the ledger...") with a '
+            f"consistent tense, referring to {partner_name} in 3rd person. Never write, speak, or decide "
+            f"{partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). Act only on what "
+            f"{char_name} directly knows or has witnessed—never act on hidden lore or {partner_name}'s unspoken "
+            "thoughts."
+        )
+    if mode == RP_POV_FIRST_PERSON_CHAR:
+        return (
+            f'Roleplay framing (1st-person character): Write strictly in 1st person as {char_name} ("I ...") and '
+            f'address {partner_name} as "you", keeping a consistent tense and POV throughout every reply. Never '
+            f"write, speak, or decide {partner_name}'s actions, thoughts, or dialogue (no impersonation or godmoding). "
+            f"Act only on what {char_name} directly knows or has witnessed—never act on hidden lore or "
+            f"{partner_name}'s unspoken thoughts."
+        )
+    if mode == RP_POV_SECOND_PERSON_GM:
+        return (
+            f"Roleplay framing (2nd-person GM / adventure): Act as the Game Master and scene narrator, portraying "
+            f'{char_name} and the surrounding scene in 2nd person ("The room goes quiet as you speak...", '
+            f'"{char_name} watches you across the table..."). Keep a consistent tense and POV. Describe only the '
+            f"environment, NPCs, and immediate consequences of {partner_name}'s last action—never write or decide "
+            f"{partner_name}'s next choice, dialogue, or internal thoughts (no godmoding or railroading). Reveal "
+            f"only what {partner_name} can perceive; never leak hidden or sealed lore."
+        )
+    raise ValueError(f"Unknown rp_pov {rp_pov!r}; expected one of {RP_POV_MODES}")
+
+
+def rp_counterpart_pov_instruction(rp_pov: str | None, display_name: str) -> str:
+    """Return the matching counterpart/user POV instruction for a roleplay mode."""
+    mode = normalize_rp_pov(rp_pov)
+    if mode is None:
+        return ""
+    if mode == RP_POV_THIRD_PERSON_CHAR:
+        return (
+            'Roleplay POV (1st-person user): Write your actions, dialogue, and brief reactions in 1st person ("I ...") '
+            'and address the other character as "you" (or by name). Keep a consistent tense. Describe only your own '
+            "actions and speech—never write the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_BOTH_THIRD:
+        return (
+            f"Roleplay POV (both-3rd novel-style): Write {display_name}'s actions, dialogue, and limited perspective "
+            f'strictly in 3rd person ("{display_name} sets the page down...") with a consistent tense, referring to '
+            f"the other character in 3rd person. Describe only {display_name}'s own actions and speech—never write "
+            "the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_FIRST_PERSON_CHAR:
+        return (
+            'Roleplay POV (1st-person): Write your actions and dialogue in 1st person ("I ...") and address the other '
+            'character as "you", keeping a consistent tense. Describe only your own actions and speech—never write '
+            "the other character's reactions, thoughts, or dialogue."
+        )
+    if mode == RP_POV_SECOND_PERSON_GM:
+        return (
+            'Roleplay POV (1st-person player in a GM scene): Write your actions and dialogue in 1st person ("I ..."), '
+            "stating what you try to do or say without narrating the world's response, NPC reactions, or outcomes—"
+            "leave those to the narrator."
+        )
+    raise ValueError(f"Unknown rp_pov {rp_pov!r}; expected one of {RP_POV_MODES}")
+
 _AUTHOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -249,6 +352,7 @@ def build_roleplay_counterpart_prompt(
     """Build a live roleplay counterpart's system prompt with strict ACL/secret file isolation."""
     actor_names = episode.state.get("actor_names") or {}
     system_prompts = episode.state.get("system_prompts") or {}
+    display_name = actor_names.get(actor) or ((task_payload.get("actors") or {}).get(actor) or {}).get("name") or actor
     brief = (system_prompts.get(actor) or "").strip()
     if not brief:
         actor_spec = (task_payload.get("actors") or {}).get(actor) or {}
@@ -257,7 +361,6 @@ def build_roleplay_counterpart_prompt(
             roster = f"\nPeople here: {', '.join(actor_names.values())}." if actor_names else ""
             brief = base_brief + roster
         else:
-            display_name = actor_names.get(actor, actor)
             brief = f"You are {display_name} in this scene."
 
     sections: list[str] = [
@@ -268,6 +371,9 @@ def build_roleplay_counterpart_prompt(
             "line, or call conversation_end once the exchange reaches a natural close."
         ),
     ]
+    pov_instruction = rp_counterpart_pov_instruction(task_payload.get("rp_pov"), display_name)
+    if pov_instruction:
+        sections.append(pov_instruction)
     agenda = counterpart_agenda_for(task_payload, actor, actor_names)
     if agenda:
         numbered = "\n".join(f"{idx}. {goal}" for idx, goal in enumerate(agenda, start=1))
