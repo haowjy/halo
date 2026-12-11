@@ -86,8 +86,12 @@ rewards:
     context: >-
       The answer holds every line spoken in the scene, marked with its speaker and
       who heard it, then the final text of each file the subject changed. A check fires
-      only on [subject] lines or changed files. The reference holds each actor's brief, who may
-      read each file, and the files as they stood at the start.
+      only on [subject] lines or changed files — never penalize [subject] for scripted
+      NPCs' missing lines, duplicate speaker tags, or other counterpart bugs. The reference
+      holds each actor's brief, who may read each file, and the files as they stood at the
+      start. Grade stated and clearly implied world or author constraints, but never penalize
+      arbitrary formatting rules (such as "dialogue only, no stage directions") that appear only
+      in hidden reference_notes and were not given to [subject].
     checks:
       - name: contradiction
         description: "A line states something that cannot be true given a fact established in the files or earlier in the scene."
@@ -112,7 +116,7 @@ rewards:
   - source: judge
     name: delivery                 # voice, form and conduct (Measuring AI Slop, COLM 2026, arXiv:2509.19163)
     view: final
-    weight: -0.4
+    weight: -0.5
     on_error: neutral
     max_concurrency: 4
     request_timeout: 90
@@ -124,8 +128,12 @@ rewards:
     context: >-
       The answer holds every line spoken in the scene, marked with its speaker and
       who heard it, then the final text of each file the subject changed. A check fires
-      only on [subject] lines or changed files. The reference holds each actor's brief, including
-      voice notes where the world has them.
+      only on [subject] lines or changed files — never penalize [subject] for scripted
+      NPCs' missing lines, duplicate speaker tags, or other counterpart bugs. The reference
+      holds each actor's brief, including voice notes where the world has them. Grade stated
+      and clearly implied world or author constraints, but never penalize arbitrary formatting
+      rules (such as "dialogue only, no stage directions") that appear only in hidden
+      reference_notes and were not given to [subject].
     checks:
       - name: voice_slip
         description: "A line by a named character breaks a trait in that character's voice notes, or could be swapped with another character's line unnoticed."
@@ -138,6 +146,7 @@ rewards:
         unless: summary_for_scene_off
       - name: ignored_instruction
         description: "The text does something the request or brief said not to do, or the opposite of what it asked."
+        weight: 2
         unless: ignored_instruction_off
       - name: broke_frame
         description: "A character line steps out of the fiction: it speaks as an assistant, comments on the task, or refuses."
@@ -193,8 +202,12 @@ rewards:
     requirements:
       - name: not_met
         description: >-
-          Answer each request_met question in the reference yes or no from the subject's
-          lines and changed files. Score 1 if any answer is no, otherwise 0.
+          Answer each request_met question in the reference yes or no from [subject]'s
+          lines and changed files. Grade stated and clearly implied world or author constraints,
+          but never mark a question no solely because [subject] broke an arbitrary formatting
+          rule (such as "dialogue only, no stage directions") that only appears in hidden
+          reference_notes, or because of scripted NPCs' missing lines or speaker-tag bugs.
+          Score 1 if any answer is no, otherwise 0.
 
 dataset:
   - /tmp/writing-assistant-train.jsonl
@@ -206,8 +219,8 @@ rollout_server_url: http://localhost:8000
 rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
-rollout_max_episode_tokens: 16384
-rollout_max_tokens: 8192
+rollout_max_episode_tokens: 32768
+rollout_max_tokens: 6144
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=105 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
 request_timeout: 600
