@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import time
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -627,6 +628,16 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        if self._should_cp_row_chunk_dapo():
+            try:
+                return self._cp_row_chunked_dapo_step(model, inputs, num_items_in_batch)
+            except torch.OutOfMemoryError as e:
+                logger.error(
+                    f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
+                    f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
+                    f"context tearing down; diagnose this OOM, not those. {e}"
+                )
+                raise
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -644,6 +655,94 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    _CP_ROW_CHUNK_DAPO: ClassVar[bool] = False
+
+    def _should_cp_row_chunk_dapo(self) -> bool:
+        """Under CP with unpacked multi-turn rows, DAPO loss is purely additive across rows (fixed round-wide
+        ``num_items_in_batch`` normalizer). Running forward+backward 1 row at a time frees each row's activation graph
+        before the next row runs, yielding identical gradients at ~1/B peak VRAM."""
+        return (
+            self._CP_ROW_CHUNK_DAPO
+            and self.parallelism_config.cp_size > 1
+            and getattr(self, "loss_type", None) == "dapo"
+            and not getattr(self, "_packs_microbatches", False)
+            and not getattr(self, "aux_loss_enabled", False)
+            and not getattr(self, "_entropy_bonus_enabled", False)
+            and getattr(self, "top_entropy_quantile", 1.0) == 1.0
+            and getattr(self, "_routing_injector", None) is None
+        )
+
+    def _cp_row_chunked_dapo_step(self, model, inputs, num_items_in_batch=None):
+        time_before = time.perf_counter()
+        cp_context, inputs = self._prepare_context_parallel_inputs(model, inputs)
+        window_end = self.accelerator.sync_gradients
+        with cp_context():
+            model.train()
+            if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
+                self.optimizer.train()
+            prepared = self._prepare_inputs(inputs)
+            if self.loss_is_scaled_for_ga is not None:
+                loss_is_scaled_for_ga = self.loss_is_scaled_for_ga
+            else:
+                loss_is_scaled_for_ga = (
+                    self.model_accepts_loss_kwargs and num_items_in_batch is not None
+                ) or self.compute_loss_func is not None
+
+            prompt_ids = prepared.get("prompt_ids") if isinstance(prepared, dict) else None
+            batch_rows = prompt_ids.size(0) if isinstance(prompt_ids, torch.Tensor) and prompt_ids.ndim >= 1 else 0
+            total_loss = None
+            if batch_rows > 1:
+                if not getattr(self, "_cp_row_chunk_logged", False) and is_global_main_process():
+                    self._cp_row_chunk_logged = True
+                    logger.info(
+                        f"CP DAPO row-chunked backward active: splitting {batch_rows}-row micro-batch "
+                        "into 1-row forward+backward passes."
+                    )
+                for row_idx in range(batch_rows):
+                    is_last_row = row_idx == batch_rows - 1
+                    self._set_window_end(window_end and is_last_row)
+                    sub_inputs = {
+                        k: (
+                            v[row_idx : row_idx + 1]
+                            if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == batch_rows
+                            else v
+                        )
+                        for k, v in prepared.items()
+                    }
+                    with self.compute_loss_context_manager():
+                        sub_loss = self.compute_loss(model, sub_inputs, num_items_in_batch=num_items_in_batch)
+                    if self.args.n_gpu > 1:
+                        sub_loss = sub_loss.mean()
+                    if not loss_is_scaled_for_ga:
+                        sub_loss = sub_loss / self.current_gradient_accumulation_steps
+                    self.accelerator.backward(sub_loss)
+                    self._finish_fsdp2_backward(model)
+                    detached = sub_loss.detach()
+                    total_loss = detached if total_loss is None else (total_loss + detached)
+                    del sub_loss, sub_inputs
+            else:
+                self._set_window_end(window_end)
+                with self.compute_loss_context_manager():
+                    sub_loss = self.compute_loss(model, prepared, num_items_in_batch=num_items_in_batch)
+                if self.args.n_gpu > 1:
+                    sub_loss = sub_loss.mean()
+                if not loss_is_scaled_for_ga:
+                    sub_loss = sub_loss / self.current_gradient_accumulation_steps
+                self.accelerator.backward(sub_loss)
+                self._finish_fsdp2_backward(model)
+                total_loss = sub_loss.detach()
+                del sub_loss
+            del prepared
+
+        self._step += 1
+        self._current_train_step_time += time.perf_counter() - time_before
+        if self._step % self.current_gradient_accumulation_steps == 0:
+            self._metrics["train"]["step_time"].append(self._current_train_step_time)
+            self._current_train_step_time = 0.0
+        if window_end:
+            free_retired_ep_buffers()
+        return total_loss
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

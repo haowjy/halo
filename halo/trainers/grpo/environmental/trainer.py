@@ -103,6 +103,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     DistributedTrainerMixin,
     GRPOTrainer,
 ):
+    _CP_ROW_CHUNK_DAPO = True
     """Its environment is given as ``environment_config`` or ``environment_cls`` + ``environment_kwargs``."""
 
     # The batches are built text-only: the build assembles a fixed set of text tensors.
