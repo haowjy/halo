@@ -45,7 +45,17 @@ environment_kwargs:
   max_observation_chars: 28000
   max_length_cutoff_recoveries: 1
   world_gate_min_words: 800  # DECISIONS #49: lower 2000w rich world_gate floor for Inkling-2-Mini (~1000w baseline)
-  reasoning_effort: high  # Uniform high thinking across long-context Stage 2 groups (16384 turn cap lets high finish in 1 shot).
+  reasoning_effort: random  # Draw low/medium/high uniformly once per GRPO group (all levels seen, apples-to-apples within group).
+  reasoning_effort_profiles:
+    low:
+      reasoning_budget: 4000
+      reasoning_price: 0.01
+    medium:
+      reasoning_budget: 8000
+      reasoning_price: 0.01
+    high:
+      reasoning_budget: 16000
+      reasoning_price: 0.01
   # Auto-compaction disabled: Stage 2 trains 32k-48k long-context continuation directly without mid-episode compaction.
   compaction_context_window: 0
   # Capped CPU MELD (odeveloper/meld, MIT) hinge penalty on subject-written creative prose
@@ -243,7 +253,7 @@ rollout_adapter_sync: true
 rollout_adapter_dir: /tmp/writing-assistant-adapters
 train_on_sampled_tokens: true
 rollout_max_episode_tokens: 49152
-rollout_max_tokens: 12288
+rollout_max_tokens: 16384
 # Launch with DIST_NCCL_TIMEOUT_MINUTES=150 HALO_DATASET_NUM_PROC=1 (environmental GRPO reads
 # HALO_DATASET_NUM_PROC instead of a dataset_num_proc YAML field; train.py also defaults it to 1).
 request_timeout: 2400
@@ -264,14 +274,16 @@ beta: 0.02
 scale_rewards: batch
 drop_degenerate_groups: true
 mask_truncated_completions: true
+zero_gradient_round_limit: 3
 use_chunked_grpo_logprobs: true
 loss_forward_importance_weights: true
 per_device_train_batch_size: 1
 # Four groups (16 rollouts/round) across 1 DP group (EP=2, CP=2): balances 32k-48k rollout latency and KV budget.
 gradient_accumulation_steps: 16
 # Leave packed_microbatch_tokens unset: CP GRPO requires unpacked chunked sampled-token scoring.
-# 32768 hit 137.2/139.8 GiB OOM by 648 MiB on GPU 1 in v5; 28672 keeps ~18-20 GiB headroom (~120 GiB/GPU).
-max_train_row_tokens: 28672
+# 32768 OOM'd by 648 MiB (v5); 28672 OOM'd by 164 MiB (v6b, 137.66/139.80 GiB).
+# 24576 passed cleanly on v1 (67.8s backward, 0 OOM, ~18-21 GiB headroom under EP=2 CP=2).
+max_train_row_tokens: 24576
 learning_rate: 8.0e-6
 num_train_epochs: 1
 gradient_checkpointing: true
