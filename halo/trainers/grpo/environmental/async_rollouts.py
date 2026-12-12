@@ -245,6 +245,21 @@ class AsyncRolloutMixin:
             return
         if self._colocated_offload_trainer_active:
             self._offload_trainer_model()
+        else:
+            device = self._resolve_trainer_model_device()
+            if device.type == "cuda":
+                gc.collect()
+                with torch.cuda.device(device):
+                    torch.cuda.synchronize(device)
+                    torch.cuda.empty_cache()
+                    alloc_gb = torch.cuda.memory_allocated(device) / (1024**3)
+                    res_gb = torch.cuda.memory_reserved(device) / (1024**3)
+                logger.info(
+                    f"Released trainer CUDA cache before rollout /wake: "
+                    f"allocated={alloc_gb:.2f} GiB reserved={res_gb:.2f} GiB"
+                )
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
         self._post_rollout_power("/wake")
         self._colocated_rollout_asleep = False
         self._colocated_rollout_prepared = True
