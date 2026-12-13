@@ -109,8 +109,8 @@ def run_generic_env_eval(args: argparse.Namespace) -> None:
                 success_threshold=args.success_threshold,
                 max_workers=args.max_workers,
                 collect_trajectories=bool(traj_path),
-                include_reasoning=args.save_reasoning,
-                seed=args.seed,
+                include_reasoning=getattr(args, "save_reasoning", False) or getattr(args, "include_thinking", False),
+                seed=getattr(args, "seed", None),
             )
         )
     finally:

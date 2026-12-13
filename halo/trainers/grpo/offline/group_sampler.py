@@ -11,17 +11,18 @@ from transformers.trainer_utils import seed_worker
 
 from halo.runtime.consensus import rank_min
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.trainers.grpo.offline.image_rows import OfflineGRPOImageCollator
 from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
 
 
 class MultiGroupSampler(Sampler):
-    """Cut contiguously across DP ranks, then shuffled with a rank-independent seed. A group may straddle ranks:
+    """Distribute rows across DP ranks, then shuffle with a rank-independent seed. A group may straddle ranks:
     advantages are precomputed and the ``1/group_size`` weight rides each row. :class:`GroupedLoaderMixin` equalizes
     per-rank counts."""
 
-    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0):
+    def __init__(self, group_ids, rank, world_size, shuffle=True, seed=0, *, interleave_shards=False):
         self.shuffle = shuffle
         # Rank-independent seed: the ranks sharing one DP slice (TP/ETP/CP siblings, a pipeline chain) must
         # iterate it in identical order.
@@ -31,7 +32,10 @@ class MultiGroupSampler(Sampler):
         for idx, gid in enumerate(group_ids):
             groups[gid].append(idx)
         indices = [idx for group in groups.values() for idx in group]
-        if world_size > 1:
+        if world_size > 1 and interleave_shards:
+            # Adjacent rows in a modality/length bucket land in the same round instead of on one rank.
+            indices = indices[rank : len(indices) // world_size * world_size : world_size]
+        elif world_size > 1:
             per_rank, remainder = divmod(len(indices), world_size)
             start = rank * per_rank + min(rank, remainder)
             indices = indices[start : start + per_rank + (1 if rank < remainder else 0)]
@@ -125,6 +129,7 @@ class GroupedLoaderMixin:
             world_size=dp_size,
             shuffle=shuffle,
             seed=resolve_data_seed(self.args) if shuffle else 0,
+            interleave_shards=isinstance(self.data_collator, OfflineGRPOImageCollator),
         )
         if get_global_world_size() > 1:
             # compute_loss gathers every batch: a rank with an extra batch blocks its peers.

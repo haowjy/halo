@@ -8,10 +8,8 @@ import errno
 import os
 import pathlib
 import platform
-import shutil
 import signal
 import struct
-import subprocess
 import time
 from collections import Counter
 
@@ -21,8 +19,10 @@ from halo.environments.sandbox import bubblewrap as _bubblewrap
 from halo.environments.sandbox.bubblewrap import BubblewrapSandbox
 from halo.environments.sandbox.local import LocalSession
 from halo.environments.tasks.coding.grading import run_solution_against_tests
+from tests.common.bubblewrap import has_bubblewrap_namespaces
 from tests.common.code_contests import CPP_REPLACING_ITS_BINARY
 
+_HOST_CAN_JAIL = has_bubblewrap_namespaces()
 _KEYRING_FILTER = _bubblewrap._keyring_filter_program
 # A one-instruction seccomp program killing every call: SECCOMP_RET_KILL_PROCESS.
 _KILL_EVERY_CALL = struct.pack("=HBBI", _bubblewrap._BPF_RET_K, 0, 0, _bubblewrap._SECCOMP_RET_KILL_PROCESS)
@@ -49,17 +49,6 @@ class _PerTest(_Counting):
 
     def open_session(self):
         return LocalSession(self._new_workspace(), self)
-
-
-def _host_can_jail() -> bool:
-    """Root, bwrap and the rights a jail needs (namespaces, a fresh /proc), probed without the sandbox's code."""
-    if os.geteuid() != 0 or shutil.which("bwrap") is None:
-        return False
-    probe = ["bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "true"]
-    return subprocess.run(probe, capture_output=True, check=False).returncode == 0
-
-
-_HOST_CAN_JAIL = _host_can_jail()
 
 
 def _build(kind: type[_Counting], **kwargs) -> _Counting:

@@ -33,6 +33,7 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
+from halo.trainers.grpo.image_inputs import crop_image_row, join_image_rows
 from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
@@ -202,6 +203,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by a trainer whose train-mode rows reach the backbone as flattened micro-batches (a packed varlen call per
     # call of the scorer) instead of one call per row.
     _packs_microbatches = False
+    _scoring_image_rows: list[dict[str, torch.Tensor] | None] | None = None
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -214,6 +216,15 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by :meth:`_scoring_with_candidates`: the ``[rows, completion_width, K]`` candidate ids the next scoring call
     # also scores, so its log-probs come back ``[rows, completion_width, 1 + K]`` with the sampled token first.
     _armed_candidate_ids: torch.Tensor | None = None
+
+    @contextmanager
+    def _scoring_with_image_rows(self, rows):
+        """Supply row-aligned vision inputs for this scorer call, including TRL's loss forward."""
+        previous, self._scoring_image_rows = self._scoring_image_rows, rows
+        try:
+            yield
+        finally:
+            self._scoring_image_rows = previous
 
     @contextmanager
     def _scoring_with_completion_term(self, term: CompletionTerm) -> Iterator[None]:
@@ -371,6 +382,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         ``None``. ``vision_inputs`` are a composite's processor tensors for the whole batch."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
+        image_rows = self._scoring_image_rows
         if self._packs_microbatches and self.model.training:
             if vision_inputs:
                 raise RuntimeError("Packed micro-batches carry no vision inputs; an image batch reached one.")
@@ -390,8 +402,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             targets = self._scored_targets(completion_ids, rows)
             chunk_vision = _vision_inputs_for_rows(vision_inputs, rows, input_ids.size(0))
             if not dense:
+                vision = chunk_vision if image_rows is None else join_image_rows(image_rows[rows], ids)
                 hidden = self._backbone_hidden_state(
-                    unwrapped_model, ids, mask, logits_to_keep, **chunk_vision
+                    unwrapped_model, ids, mask, logits_to_keep, **(vision or {})
                 )  # (b, ltk, H)
                 inputs = head.head_inputs(hidden)
                 logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
@@ -403,7 +416,13 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             # Dense rows: one sweep over every row's real completion tokens, the window's zero tail masked
             # downstream, so the head pays the rows' lengths, not the padded width, and runs once.
             hidden, widths = self._dense_last_hidden_state(
-                unwrapped_model, ids, mask, logits_to_keep, spans=(spans[rows], completions[rows]), **chunk_vision
+                unwrapped_model,
+                ids,
+                mask,
+                logits_to_keep,
+                spans=(spans[rows], completions[rows]),
+                image_rows=None if image_rows is None else image_rows[rows],
+                **chunk_vision,
             )
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
@@ -485,7 +504,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         return host_row_spans(armed)
 
     def _dense_last_hidden_state(
-        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None, **vision_inputs
+        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, spans=None, image_rows=None, **vision_inputs
     ):
         """Each row's width is at least 1 so it stays autograd-connected (a pruned row drops its FSDP/EP backward
         collectives). Trimming with ``attention_mask=None`` keeps FA4 on its dense kernel and restores positions
@@ -494,16 +513,16 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         spans, n_comps = spans if spans is not None else dense_row_spans(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
         batch_rows = input_ids.size(0)
-        rows = [
-            self._backbone_hidden_state(
-                unwrapped_model,
-                input_ids[i : i + 1, lo:hi],
-                None,
-                width,
-                **_vision_inputs_for_rows(vision_inputs, slice(i, i + 1), batch_rows, slice(lo, hi)),
-            )[0, -width:]
-            for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True))
-        ]
+        rows = []
+        for i, ((lo, hi), width) in enumerate(zip(spans, widths, strict=True)):
+            ids = input_ids[i : i + 1, lo:hi]
+            if image_rows is not None:
+                image = image_rows[i]
+                vision = {} if image is None else crop_image_row(image, lo, hi)
+            else:
+                vision = _vision_inputs_for_rows(vision_inputs, slice(i, i + 1), batch_rows, slice(lo, hi))
+            hidden = self._backbone_hidden_state(unwrapped_model, ids, None, width, **vision)
+            rows.append(hidden[0, -width:])
         return torch.cat(rows), widths
 
     def _dense_completion_hidden_state(self, unwrapped_model, input_ids, attention_mask, logits_to_keep):

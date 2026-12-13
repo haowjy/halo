@@ -4,7 +4,6 @@ that Halo's own loader, render, tokenization and collator turn into the batches 
 
 import hashlib
 import json
-import runpy
 from pathlib import Path
 
 import pytest
@@ -13,13 +12,12 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.data.sources.loading import load_dataset_from_source
-from halo.trainers.grpo.offline.group_rows import tokenize_offline_grpo_rows
+from halo.trainers.grpo.offline.group_rows import render_offline_grpo_row, tokenize_offline_grpo_rows
 from scripts.benchmarks.reference import recording, rollouts
 from scripts.benchmarks.reference.canonical import BUILD_FILE, HALO_DIR, recorded_sha256
 from scripts.benchmarks.reference.rows import CANONICAL_FILE, data_dir
 from tests.cpu.benchmarks.test_reference_data import TEMPLATE
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 SPECIALS = ["<unk>", "<pad>", "<|im_start|>", "<|im_end|>"]
 VOCAB = {
     word: index
@@ -158,9 +156,8 @@ def _collated_group(directory: Path, tokenizer) -> dict:
     """The first group of the set in ``directory`` as the trainer collates it: Halo's loader on ``canonical.jsonl``,
     which the launch reads as its dataset, the offline GRPO script's render, Halo's tokenization with the recipes'
     advantage method, and the collator, all four rows in one batch."""
-    render = runpy.run_path(str(REPO_ROOT / "scripts/training/grpo/offline.py"))["render_offline_grpo_row"]
     train = load_dataset_from_source(str(directory / CANONICAL_FILE))["train"].select(range(1))
-    rendered = [render(dict(row), tokenizer, None, None) for row in train]
+    rendered = [render_offline_grpo_row(dict(row), tokenizer, None, None) for row in train]
     columns = tokenize_offline_grpo_rows(
         {key: [row[key] for row in rendered] for key in ("prompt", "completions", "rewards")},
         list(range(len(rendered))),

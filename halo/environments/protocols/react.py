@@ -356,7 +356,12 @@ Always think before acting, and provide a Final Answer when you're done."""
                 trajectory.last_assistant_message().calls_rejected = True
 
         reward = self._book_tool_call(trajectory, step.action, success, fault)
-        trajectory.add_message(Message.user(f"Observation: {self._truncate_observation(observation)}"))
+        observation = self._truncate_observation(observation)
+        if isinstance(observation, str):
+            observation = f"Observation: {observation}"
+        else:
+            observation = [{"type": "text", "text": "Observation: "}, *observation]
+        trajectory.add_message(Message.user(observation))
         return reward, info
 
     def _final_answer(self, trajectory: Trajectory) -> str | None:

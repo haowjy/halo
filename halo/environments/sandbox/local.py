@@ -453,6 +453,11 @@ class LocalSession(SandboxSession):
         self._require_intact()
         return self.workspace.read(path)
 
+    def read_file_bytes(self, path: str, max_bytes: int) -> bytes | None:
+        self.reject_unsafe_path(path)
+        self._require_intact()
+        return self.workspace.read_bytes(path, max_bytes)
+
     def list_files(self) -> list[str]:
         self._require_intact()
         return self.workspace.files()

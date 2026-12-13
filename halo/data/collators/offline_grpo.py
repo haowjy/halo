@@ -19,6 +19,7 @@ logger = info_logger(__name__)
 
 # Raw reference scores align with completion tokens, independent of the scoring parallelism.
 REF_PER_TOKEN_LOGPS_COLUMN = "ref_per_token_logps"
+COMPLETION_LOSS_MASK_COLUMN = "completion_loss_mask"
 # An image run's rows: the rendered prompt the collator expands again, and a hash of the group's images.
 PROMPT_TEXT_COLUMN = "prompt_text"
 IMAGE_DIGEST_COLUMN = "image_digest"
@@ -96,6 +97,11 @@ class OfflineGRPODataCollatorWithPadding:
         }
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
+        if COMPLETION_LOSS_MASK_COLUMN in features[0]:
+            output[COMPLETION_LOSS_MASK_COLUMN] = pad(
+                [torch.tensor(row[COMPLETION_LOSS_MASK_COLUMN], dtype=torch.bool) for row in features],
+                padding_value=0,
+            )
 
         return output
 

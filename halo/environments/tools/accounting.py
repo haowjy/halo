@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from halo.config_validation import require_finite, require_int
+from halo.environments.episodes.content import MessageContent
 from halo.environments.episodes.episode_keys import (
     EPISODE_INVALID_KEY,
     EPISODE_INVALID_REASON_KEY,
@@ -12,7 +13,7 @@ from halo.environments.episodes.episode_keys import (
     SANDBOX_FAULT_INFRA,
     SANDBOX_FAULT_KEY,
 )
-from halo.environments.episodes.messages import Trajectory, truncate_text
+from halo.environments.episodes.messages import TRUNCATION_MARKER, Trajectory, truncate_text
 from halo.environments.sandbox.results import SandboxFault, SandboxInfraError
 from halo.environments.tools.definitions import (
     TOOL_CALL_REFUSALS,
@@ -59,10 +60,12 @@ def initial_tool_counters(budgets: dict[str, int]) -> dict[str, Any]:
     }
 
 
-def tool_call_outcome(name: str, outcome: str | Exception) -> tuple[str, bool, SandboxFault | None]:
+def tool_call_outcome(
+    name: str, outcome: MessageContent | Exception
+) -> tuple[MessageContent, bool, SandboxFault | None]:
     """Any exception but a refusal or a sandbox fault is a broken tool, logged with its traceback."""
     if not isinstance(outcome, Exception):
-        return str(outcome), True, None
+        return outcome, True, None
     fault = outcome if isinstance(outcome, SandboxFault) else None
     if isinstance(outcome, TOOL_CALL_REFUSALS):
         logger.debug("Tool %r refused the call: %s", name, outcome)
@@ -191,7 +194,26 @@ class ToolCallAccountingMixin:
         trajectory.info.setdefault(SANDBOX_FAULT_KEY, SANDBOX_FAULT_AGENT)
         return self._credit_tool_call(trajectory, False)
 
-    def _truncate_observation(self, content: str, limit: int | None = None) -> str:
+    def _truncate_observation(self, content: MessageContent, limit: int | None = None) -> MessageContent:
         """``0`` caps nothing. Capping at the source keeps the trajectory small and rollout and recompute identical."""
         limit = self.max_observation_chars if limit is None else limit
-        return truncate_text(content, limit) if limit else content
+        if not limit:
+            return content
+        if isinstance(content, str):
+            return truncate_text(content, limit)
+        dropped = sum(len(part["text"]) for part in content if part["type"] == "text") - limit
+        if dropped <= 0:
+            return content
+        kept = []
+        for part in content:
+            if part["type"] != "text":
+                kept.append(part)
+                continue
+            text = part["text"]
+            if len(text) <= limit:
+                kept.append(part)
+                limit -= len(text)
+            elif dropped:
+                kept.append({**part, "text": text[:limit] + TRUNCATION_MARKER.format(dropped=dropped)})
+                limit = dropped = 0
+        return kept

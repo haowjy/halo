@@ -158,8 +158,8 @@ Pin a Halo template with `force_chat_template` where those renders are not the t
 
 The Qwen3.6 code-contests async GRPO recipes pin `jinja-templates/qwen3/qwen3.6-reasoning-effort.jinja` with
 `force_chat_template: true`, and the servers run `--chat-template` on the same file
-(`VLLM_CHAT_TEMPLATE` in the compose file). It is the hub template reduced to text-only tool use,
-with carried reasoning always rendered and the vision branch dropped, plus a system-block line stating the
+(`VLLM_CHAT_TEMPLATE` in the compose file). It renders carried reasoning and native tool results (including [image turns](../training-methods/async-grpo/episodes.md#image-turns))
+and adds a system-block line stating the
 episode's `reasoning_effort`, which the hub template has no variable for
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
 

@@ -88,11 +88,91 @@ The OpenAI client retries transport failures itself. Training's retry policy (`m
 
 A score left with no sample reads `nan`.
 
+## Held-out agent benchmarks
+
+The endpoint suite in `scripts/environments/evals/suite.py` runs external benchmarks in order:
+
+| Runner | Scope and grade |
+|---|---|
+| `bfcl-v3` | Gorilla BFCL v3 multi-turn: base, missing function, missing parameter, and long context. Gorilla simulates native tool calls and checks state and responses. |
+| `terminal-bench-science` | Eight screened CPU research tasks across five disciplines. The agent works in the task container; a separate Harbor verifier grades the submitted files. |
+| `science-agent-bench` | Verified ScienceAgentBench, 36 of Harbor's 38 Category A tasks. The model writes and repairs Python with execution diagnostics; a separate container runs the official exact graders. Tasks 22 and 78 are outside scope: untrusted pickle and protein engineering, respectively. |
+| `bixbench-mcq` | BixBench 1.5, zero-shot closed book without refusal. This measures choice accuracy, not capsule analysis with the notebook agent. |
+| `labbench-protocolqa`, `labbench-tableqa` | Public ProtocolQA and TableQA, exact choice without refusal. TableQA defaults to pinned Tesseract OCR so a text-only endpoint sees the tables. `--table-input vision` sends the original images to a vision endpoint. Do not compare OCR results with vision results. |
+| `swebench-verified` | Fixed slice of 50 ordinary numerical, analysis and plotting issues. mini-SWE-agent makes the patch with native bash calls and SWE-bench grades it in Docker. The slice bounds the image pulls and run time for a coding regression check. |
+
+The MCQ runners leave out questions on pathogens and biological engineering and list their excluded IDs in
+`summary.json`. No runner uses an LLM judge or user simulator. Keep the benchmark rows and answers out of training.
+
+### Setup and run
+
+Give the external harnesses their own Python 3.12 environments. The runner needs no Halo imports or local GPU.
+Docker must be available on the runner host for Terminal-Bench-Science, ScienceAgentBench and SWE-bench. Allow space in both the cache
+and the Docker data root: SWE-bench pulls an image for each selected issue. The first three smoke images have
+reported uncompressed sizes of about 4.16, 3.93 and 7.08 GB, with some shared layers.
+
+```bash
+root=/path/to/large/volume/evals  # results and the shared cache
+cache=$root/cache
+uv venv --python 3.12 "$cache/runner-venv"
+uv pip install --python "$cache/runner-venv/bin/python" -r scripts/environments/evals/requirements.txt
+uv venv --python 3.12 "$cache/swe-venv"
+uv pip install --python "$cache/swe-venv/bin/python" mini-swe-agent==2.4.6 swebench==4.1.0
+```
+
+Terminal-Bench-Science uses the public [Hugging Face task snapshot](https://huggingface.co/datasets/harborframework/terminal-bench-science/tree/3fa37d3e709a156f5e61e0c6f03d110362172a12)
+at revision `3fa37d3e709a156f5e61e0c6f03d110362172a12`. It downloads only the selected tasks' instructions, environments
+and tests, then builds their agent and verifier images. Downloads and builds may need network access; neither
+container has network access at runtime. The model uses bash for commands and file edits. Only declared output
+files go to the verifier, which grades them with the task's own `test.sh` and binary reward.
+
+```bash
+"$cache/runner-venv/bin/python" -m scripts.environments.evals.suite --output-root "$root" \
+  --endpoint http://127.0.0.1:18085/v1 --model "$served_model" \
+  --run-name tb-science-base --bench terminal-bench-science --tb-science-domain life-sciences --limit 2
+```
+
+Omit `--tb-science-domain` to select all five domains in the screened slice. The runner sorts task paths before
+applying `--limit`. Report this as a screened, offline-agent slice, not a score on Harbor's full release.
+
+ScienceAgentBench requires the upstream `benchmark_verified.zip` and its SHA-256, plus a trusted local CPU
+Docker image with Python, NumPy and the selected tasks' dependencies. Supply `--science-archive`,
+`--science-sha256` and `--science-image`. The model's container has no network and sees only that task's
+read-only inputs and program; the grader sees the output files and official grading assets.
+
+From the repository root, use the model ID your endpoint returns from `/models`. The server must support native
+tool calls on the agentic runners. Set `OPENAI_API_KEY` only if the server requires it.
+
+```bash
+"$cache/runner-venv/bin/python" -m scripts.environments.evals.suite --output-root "$root" \
+  --endpoint http://127.0.0.1:18085/v1 --model "$served_model" \
+  --run-name base-smoke --bench bfcl-v3 --limit 3
+```
+
+Repeat `--bench` to select more runners. Omit `--bench` and `--limit` for the full suite, and give each run a
+new name. `--max-workers` bounds concurrent episodes within a benchmark and defaults to 16.
+Use fewer workers if Terminal-Bench-Science tasks compete for host resources. ScienceAgentBench runs at
+most two episodes at once to bound Docker memory, and SWE-bench uses one.
+`--sampling` takes a JSON object that overrides the
+Qwen3.6 general-thinking defaults. The requests carry `temperature`, `top_p`, `top_k`, `min_p`,
+`presence_penalty`, `repetition_penalty` and `max_tokens`. Hold these, the turn and timeout budgets, and the
+MCQ choice-order seed constant when you rerun against a trained model.
+
+A request that fails on a connection error, a timeout or HTTP 408, 429 or 5xx is retried up to three times
+with exponential backoff; `summary.json` counts the retries.
+The driver prints each benchmark's pass count and wall time. It puts `summary.json`, `episodes.jsonl` and
+available raw responses or harness traces under `<output-root>/<benchmark>/<run-name>/`. Each scored episode
+includes its messages and any tool observations. Keep these data and traces outside git.
+A failed adapter leaves an incomplete summary and does not stop the next benchmark; the
+driver exits nonzero if any selected benchmark failed. The summaries give turn, tool-call and limit counts.
+Terminal-Bench-Science, ScienceAgentBench and BFCL count tool-call markup left in a reply as an unparsed call;
+SWE-bench counts every reply without a native call. Compare those counts within one benchmark.
+
 ## Output files
 
 `--output_path <path.json>` dumps per-example results: `group`, `id`, and per sample `reward`, `success`, `stats`, `error` or `generation_error` where set, plus any recorded trajectory.
 
-`--save_trajectories <path.jsonl>` records the full run, each assistant turn without its reasoning unless `--save_reasoning` keeps it under both `thinking` and `reasoning_content` (the meta line records which); `--trajectory_dir <folder>`, which it excludes, auto-names one file per run: `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (other than `harness`) and any contest selection. Either flag given an empty path, or `--save_reasoning` with neither, stops the run before its environment is built.
+`--save_trajectories <path.jsonl>` records the full run, each assistant turn without its reasoning unless `--save_reasoning` (or `--include_thinking` on `eval_env.py`) keeps it under both `thinking` and `reasoning_content` (the meta line records which); `--trajectory_dir <folder>`, which it excludes, auto-names one file per run: `<model>__<env_type>__<split>.jsonl`, or for the coding script `<model>__<adapter>__<split>__<language>.jsonl` plus `__<eval_protocol>` (other than `harness`) and any contest selection. Either flag given an empty path, or `--save_reasoning` with neither, stops the run before its environment is built.
 
 Line 1 is a `meta` record of the run's contract: model, env type, dataset/config/split, effective `max_turns`, `rollout`, `training_config`, `seed`, `system_prompt`, tool schemas, and for coding the adapter, contest `selection`, language, `eval_protocol`, effort and `env_grading`.
 

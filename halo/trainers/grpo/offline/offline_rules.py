@@ -26,6 +26,42 @@ def require_tokenizer(processing_class):
     return resolve_tokenizer(processing_class)
 
 
+def reject_offline_image_options(args, parallelism_config, *, peft: bool) -> None:
+    """Refuse layouts and objectives that cannot score processor-expanded image rows."""
+    if parallelism_config is not None:
+        for field, size in (
+            ("context_parallel_size", parallelism_config.cp_size),
+            ("pipeline_parallel_size", parallelism_config.pp_size),
+            ("tensor_parallel_size", parallelism_config.tp_size),
+            ("expert_tensor_parallel_size", parallelism_config.expert_tp_size),
+        ):
+            if size > 1:
+                raise ValueError(f"Offline GRPO image rows require {field}=1 (DP/EP only).")
+    if not args.use_chunked_grpo_logprobs:
+        raise ValueError("Offline GRPO image rows require use_chunked_grpo_logprobs: true.")
+    if args.per_device_train_batch_size != 1 or args.per_device_eval_batch_size != 1:
+        raise ValueError(
+            "Offline GRPO image rows require per_device_train_batch_size=1 and per_device_eval_batch_size=1."
+        )
+    if not args.assistant_only_loss:
+        raise ValueError("Offline GRPO image rows require assistant_only_loss: true to mask tool and image tokens.")
+    if not peft:
+        raise ValueError("Offline GRPO image rows require PEFT LoRA on language modules with the vision tower frozen.")
+
+
+def reject_parallel_assistant_only_loss(assistant_only_loss: bool, parallelism_config) -> None:
+    """Refuse layouts whose loss adapters do not consume completion_loss_mask."""
+    if (
+        assistant_only_loss
+        and parallelism_config is not None
+        and (parallelism_config.is_cp_mode or parallelism_config.is_pp_mode)
+    ):
+        raise ValueError(
+            "Offline GRPO assistant_only_loss is not supported under context or pipeline parallelism. "
+            "Disable assistant_only_loss or use context_parallel_size=1 and pipeline_parallel_size=1."
+        )
+
+
 def require_processor(processing_class) -> ProcessorMixin:
     """An image run's ``processing_class``, which renders and expands its prompts."""
     if not isinstance(processing_class, ProcessorMixin):
@@ -77,8 +113,6 @@ def reject_image_batches_cut_per_row(args, config, attn_implementation: str | No
         f"on {config.model_type} under {attn_implementation} attention, and a row's pixels cannot be cut from the "
         f"batch's row-major pixel_values. To train it, {remedies}."
     )
-
-
 def reject_offline_pp_options(args, parallelism_config, peft_config, compute_metrics) -> None:
     """Its own gate rather than the spine's ``_reject_unsupported_pp_options`` hook, which never sees ``peft_config``
     and ``compute_metrics``, explicit constructor parameters."""

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from halo.environments.episodes.content import MessageContent, has_image_parts, resolve_image_content
 from halo.environments.episodes.messages import Message
 from halo.environments.sandbox.results import SandboxFault
 
@@ -145,12 +146,17 @@ class NativeTool:
         bound = dict(arguments)
         for parameter in self.parameters:
             value = bound.get(parameter.name)
-            if parameter.type == "string" and parameter.name in bound:
-                # A JSON scalar reads as its str() (an engine's parser may send ``"stdin": 5``) and a null as an
-                # omission; a list ``code`` passed on would fail inside the sandbox, read as a backend fault.
-                if value is None:
-                    del bound[parameter.name]
-                elif not isinstance(value, str | int | float):
+            kind = parameter.type
+            if value is None and (kind == "string" or (not parameter.required and kind in {"number", "boolean"})):
+                bound.pop(parameter.name, None)
+            if parameter.name in bound and (
+                (kind == "number" and type(value) not in {int, float})
+                or (kind == "boolean" and type(value) is not bool)
+            ):
+                raise ToolArgumentError(f"{self.name}: {parameter.name} must be a {kind}, got {type(value).__name__}")
+            if kind == "string" and parameter.name in bound:
+                # An engine may send a number for a string, but passing a list to the sandbox reads as a backend fault.
+                if not isinstance(value, str | int | float):
                     raise ToolArgumentError(
                         f"{self.name}: {parameter.name} must be a string, got {type(value).__name__}"
                     )
@@ -186,20 +192,24 @@ class NativeTool:
         to control."""
         return self.budget_message or f"Not executed: this task's budget for {self.name} is spent."
 
-    def execute(self, **kwargs) -> str:
+    def execute(self, **kwargs) -> MessageContent:
         if self.handler:
-            return self._as_text(self.handler(**self._bind_for_call(self.handler, kwargs)))
+            return self._resolve_content(self.handler(**self._bind_for_call(self.handler, kwargs)))
         raise NotImplementedError(f"Tool '{self.name}' has no sync handler")
 
-    async def execute_async(self, **kwargs) -> str:
+    async def execute_async(self, **kwargs) -> MessageContent:
         if self.async_handler:
-            return self._as_text(await self.async_handler(**self._bind_for_call(self.async_handler, kwargs)))
+            return self._resolve_content(await self.async_handler(**self._bind_for_call(self.async_handler, kwargs)))
         if self.handler:
-            return self._as_text(await asyncio.to_thread(self.handler, **self._bind_for_call(self.handler, kwargs)))
+            return self._resolve_content(
+                await asyncio.to_thread(self.handler, **self._bind_for_call(self.handler, kwargs))
+            )
         raise NotImplementedError(f"Tool '{self.name}' has no handler")
 
     @staticmethod
-    def _as_text(result: Any) -> str:
+    def _resolve_content(result: Any) -> MessageContent:
+        if has_image_parts(result):
+            return resolve_image_content(result)
         return result if isinstance(result, str) else str(result)
 
 
@@ -279,7 +289,7 @@ class NativeToolCall:
 class NativeToolResult:
     tool_call_id: str
     name: str
-    content: str
+    content: MessageContent
     success: bool = True
     # Nothing ran: the model invented it. Structural, since a tool's own failure can reproduce any wording, and the
     # protocol drops a turn from training on this flag alone.
@@ -290,6 +300,12 @@ class NativeToolResult:
     budget_spent: bool = False
     # Booked by type (infra or agent-caused) rather than as a tool error; it ends the episode.
     sandbox_fault: SandboxFault | None = None
+
+    def append_text(self, text: str) -> None:
+        if isinstance(self.content, list):
+            self.content = [*self.content, {"type": "text", "text": text}]
+        else:
+            self.content += text
 
     def to_message(self):
         return Message.tool(self.content, self.tool_call_id, self.name)

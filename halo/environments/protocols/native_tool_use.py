@@ -8,6 +8,7 @@ from typing import Any
 
 from halo.config_validation import require_finite, require_int
 from halo.environments.environment_base import AsyncEnvironmentBase, EnvironmentBase
+from halo.environments.episodes.content import MessageContent
 from halo.environments.episodes.episode_keys import (
     ANSWER_KEY,
     COMPLETED_KEY,
@@ -157,7 +158,7 @@ class NativeToolUseEnvironment(EnvironmentBase):
             unknown_tool=True,
         )
 
-    def _result_from_call(self, tc: NativeToolCall, outcome: str | Exception) -> NativeToolResult:
+    def _result_from_call(self, tc: NativeToolCall, outcome: MessageContent | Exception) -> NativeToolResult:
         content, success, fault = tool_call_outcome(tc.name, outcome)
         return NativeToolResult(
             tool_call_id=tc.id,

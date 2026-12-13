@@ -1,4 +1,4 @@
-{#- Qwen3.6 for text-only tool-use RL: the hub template cut to what the rollouts use (hub tool spellings), plus the
+{#- Qwen3.6 for tool-use RL: the hub template cut to what the rollouts use (hub tool spellings), plus the
     episode's reasoning_effort stated in the system block, never as a token count. enable_thinking: false closes the
     block in the generation prompt. A turn carrying no reasoning renders the hub's preserve_thinking=true empty block,
     none under preserve_thinking: false with thinking on, since with none carried a history of empty blocks leads the
@@ -8,7 +8,9 @@
         {{- content }}
     {%- elif content is iterable and content is not mapping %}
         {%- for item in content %}
-            {%- if 'text' in item %}
+            {%- if item.type in ['image', 'image_url'] %}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
+            {%- elif 'text' in item %}
                 {{- item.text }}
             {%- else %}
                 {{- raise_exception('Unexpected item type in content.') }}

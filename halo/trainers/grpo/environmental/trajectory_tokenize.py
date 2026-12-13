@@ -9,7 +9,9 @@ from typing import NamedTuple
 import torch
 
 from halo.data.chat_render import resolve_template_conversation
+from halo.data.vlm_render import resolve_image_token_ids
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
+from halo.environments.episodes.content import has_image_parts
 from halo.environments.episodes.episode_keys import (
     CONTEXT_OVERFLOW_KEY,
     EPISODE_INVALID_KEY,
@@ -24,7 +26,10 @@ from halo.models.introspection.context_window import (
     is_bounded_length,
     resolve_model_context_window,
 )
+from halo.models.introspection.module_tree import media_module_names
+from halo.trainers.grpo.environmental.image_rows import build_image_prompt
 from halo.trainers.grpo.environmental.trajectory_spans import TemplateSpanError, locate_assistant_spans
+from halo.trainers.hidden_state_forward import reject_backbone_without_image_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +53,7 @@ class TurnRow(NamedTuple):
     turn_routing: TurnRouting | None
     negative_only: bool = False
     candidates: CandidateLogprobs | None = None
+    image_inputs: dict[str, torch.Tensor] | None = None
 
 
 def single_trajectory_row(tokenized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> list[TurnRow]:
@@ -145,10 +151,14 @@ class TrajectoryTokenizeMixin:
         if not traj or not any(m.role == "assistant" for m in traj.messages):
             return single_trajectory_row(self._tokenize_trajectory(result))
         messages = traj.messages
+        image_start = next((i for i, m in enumerate(messages) if has_image_parts(m.content)), len(messages))
         # One always-trained turn without captured ids falls the whole trajectory back rather than silently
         # dropping it (an empty capture is a zero-token turn, not a missing one), unless the view rewrites earlier
         # turns, where no whole-trajectory render is what the engine saw.
         if any(m.token_ids is None for m in messages if m.role == "assistant" and not m.untrainable):
+            if image_start < len(messages):
+                self._batch_errors.record("Image episodes require vLLM sampled token IDs; cannot re-render whole.")
+                return single_trajectory_row(self._masked_trajectory_tensors())
             remedy = (
                 "Run the vLLM server with --return-tokens-as-token-ids (docker-compose.vllm.yml passes it)."
                 if self._rollout_backend == VLLM_BACKEND
@@ -177,6 +187,35 @@ class TrajectoryTokenizeMixin:
         for idx, m in enumerate(messages):
             # A zero-token turn has nothing to train: its render would weight scaffolding the engine never emitted.
             if m.role != "assistant" or not m.token_ids:
+                continue
+            if idx > image_start:
+                try:
+                    view = self._rollout_env.observation_view(messages[:idx])
+                    processor = self._image_turn_processor
+                    if processor.image_token_id in m.token_ids:
+                        raise ValueError("A sampled completion contains an image placeholder with no pixels.")
+                    if not m.prompt_token_ids:
+                        raise ValueError("The image-bearing turn did not return vLLM prompt_token_ids.")
+                    if not self._admit_row(
+                        "Image training row",
+                        len(m.prompt_token_ids),
+                        "sampled completion",
+                        len(m.token_ids),
+                        "an expanded image prompt",
+                    ):
+                        continue
+                    image_inputs = build_image_prompt(
+                        processor,
+                        view,
+                        m.prompt_token_ids,
+                        {**template_kwargs, "tools": self._tools_schema},
+                    )
+                except (
+                    Exception
+                ) as exc:  # the batch fence must raise on every rank, not only the one holding the image
+                    self._batch_errors.record(f"Image turn {idx}: {exc}")
+                    return single_trajectory_row(self._masked_trajectory_tensors())
+                rows.append(self._sampled_turn_row(m, m.prompt_token_ids, image_inputs=image_inputs))
                 continue
             # Engine prompt ids first: a client re-render drifts on effort steering, tool schemas and channels.
             if m.prompt_token_ids:
@@ -207,7 +246,9 @@ class TrajectoryTokenizeMixin:
                 rows.append(self._sampled_turn_row(m, prompt_ids))
         return rows or single_trajectory_row(self._masked_trajectory_tensors())
 
-    def _sampled_turn_row(self, message, prompt_ids: list[int]) -> TurnRow:
+    def _sampled_turn_row(
+        self, message, prompt_ids: list[int], *, image_inputs: dict[str, torch.Tensor] | None = None
+    ) -> TurnRow:
         """All ids trained, with sampling log-probs where the engine returned one per id and routing under
         ``routing_replay='rollout'`` (a malformed payload recorded, so the raise stays rank-uniform)."""
         completion = list(message.token_ids)
@@ -221,22 +262,59 @@ class TrajectoryTokenizeMixin:
                 )
             except ValueError as e:
                 self._batch_errors.record(f"routing_replay='rollout': malformed routed_experts payload: {e}")
+        loss_mask = torch.ones(len(completion), dtype=torch.long)
+        if image_inputs is not None:
+            loss_mask = torch.tensor([token not in self._image_token_ids for token in completion], dtype=torch.long)
         return TurnRow(
             prompt_ids=torch.tensor(prompt_ids, dtype=torch.long),
             completion_ids=torch.tensor(completion, dtype=torch.long),
-            loss_mask=torch.ones(len(completion), dtype=torch.long),
+            loss_mask=loss_mask,
             sampling_logps=(
                 torch.tensor(logprobs, dtype=torch.float32) if logprobs and len(logprobs) == len(completion) else None
             ),
             turn_routing=turn_routing,
             negative_only=message.untrainable,
             candidates=message.candidates,
+            image_inputs=image_inputs,
         )
+
+    @cached_property
+    def _image_turn_processor(self):
+        cfg = self.async_config
+        if self._rollout_backend != VLLM_BACKEND:
+            raise ValueError("Image turns require the vLLM rollout backend.")
+        if self._image_processor is None or not self._model_accepts_multimodal:
+            raise ValueError("Image turns need a multimodal checkpoint and its processor.")
+        if not self._use_chunked_grpo_logprobs or cfg.packed_microbatch_tokens is not None:
+            raise ValueError("Image turns require chunked GRPO log-probs and no packed microbatches.")
+        if cfg.isr_engine_reference:
+            raise ValueError("Image turns do not support token-only engine rescoring (isr_engine_reference).")
+        axes = self.parallelism_config
+        if max(axes.tp_size, axes.expert_tp_size, axes.cp_size) > 1:
+            raise ValueError("Image turns support DP and EP, not TP, ETP, or CP.")
+        policy = self.accelerator.unwrap_model(self.model)
+        reject_backbone_without_image_inputs(
+            policy,
+            remedy="Train it on an environment whose observations carry no images, or train a composite whose "
+            "text model takes pixel_values (Qwen3.5 or Qwen3.6).",
+        )
+        media = media_module_names(policy)
+        if not media or any(p.requires_grad for name in media for p in policy.get_submodule(name).parameters()):
+            raise ValueError("Image turns require a frozen vision tower and projector; target only language LoRA.")
+        return self._image_processor
+
+    @cached_property
+    def _image_token_ids(self) -> set[int]:
+        return resolve_image_token_ids(self._tokenizer, self._image_turn_processor)
 
     def _tokenize_trajectory(self, result: RolloutResult) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The mask is 0 on env-injected tokens and untrainable turns, whose re-render is not what the engine emitted
         (a cut turn comes back closed by template tokens)."""
         messages = result.trajectory.messages if result.trajectory else []
+        if any(has_image_parts(message.content) for message in messages):
+            if not self.async_config.train_on_sampled_tokens:
+                self._batch_errors.record("Image turns require train_on_sampled_tokens: true.")
+            return self._masked_trajectory_tensors()
         first_assistant_idx = next((i for i, m in enumerate(messages) if m.role == "assistant"), None)
         if first_assistant_idx is None:
             return self._masked_trajectory_tensors()

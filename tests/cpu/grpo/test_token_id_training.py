@@ -406,9 +406,8 @@ def test_old_logps_aligned_1to1_with_sampled_ids():
     rows = _turns_stub()._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
 
     assert len(rows) == 2
-    for (_, comp, mask, old, _routing, _negative_only, _candidates), ids, lps in zip(
-        rows, [[10, 11, 12], [20, 21]], [[-0.1, -0.2, -0.3], [-0.4, -0.5]], strict=True
-    ):
+    for row, ids, lps in zip(rows, [[10, 11, 12], [20, 21]], [[-0.1, -0.2, -0.3], [-0.4, -0.5]], strict=True):
+        comp, old = row.completion_ids, row.sampling_logps
         assert comp.tolist() == ids
         assert old is not None and old.dtype == torch.float32
         assert old.shape == comp.shape, "old_logps must be 1:1 with completion ids"

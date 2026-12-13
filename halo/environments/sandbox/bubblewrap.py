@@ -24,15 +24,17 @@ import time
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
+from halo.env import env_flag, env_positive_int
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT
-from halo.environments.sandbox.inlined_source import JAIL_SUPERVISOR_FILES, inlined_source
+from halo.environments.sandbox.inlined_source import JAIL_SUPERVISOR_FILES, SHELL_SUPERVISOR_FILES, inlined_source
 from halo.environments.sandbox.jail_supervisor import (
     MESSAGE_BYTES,
     MQUEUE_DIR,
     TEARDOWN_POLL_SECONDS,
     TEARDOWN_SECONDS,
 )
-from halo.environments.sandbox.languages import LanguageSpec
+from halo.environments.sandbox.languages import LanguageSpec, require_language
+from halo.environments.sandbox.limits import LOCAL_FSIZE_LIMIT, SHELL_FOREGROUND_MAX_MINUTES
 from halo.environments.sandbox.local import (
     LAUNCH_TIMEOUT_SECONDS,
     PYTHON_INTERPRETER,
@@ -44,7 +46,7 @@ from halo.environments.sandbox.local import (
     sandbox_execution_gate,
     stdio_files,
 )
-from halo.environments.sandbox.results import SandboxInfraError, SandboxResult, host_fault_result
+from halo.environments.sandbox.results import SandboxAgentFault, SandboxInfraError, SandboxResult, host_fault_result
 from halo.environments.sandbox.workspace import Owner, Workspace
 
 logger = logging.getLogger(__name__)
@@ -98,6 +100,7 @@ _FILTER_FD_PLACEHOLDER = "$SECCOMP_FD"
 
 # Run by the jail's interpreter with ``-c``: the toolkit is not inside the jail.
 _SUPERVISOR_SOURCE = inlined_source(JAIL_SUPERVISOR_FILES)
+_SHELL_SOURCE = inlined_source(SHELL_SUPERVISOR_FILES)
 # Seconds a batch jail's answer may take past its run's time limit before the jail counts as lost.
 _BATCH_ANSWER_SLACK_SECONDS = TEARDOWN_SECONDS + LAUNCH_TIMEOUT_SECONDS
 # What the shell that execs a one-shot run's program adds to its environment, given a batch jail's program too.
@@ -136,6 +139,12 @@ def _subordinate_id(path: str) -> int | None:
             if name in ("root", "0") and start.isdigit() and count.isdigit() and int(count) > _BATCH_PROGRAM_ID:
                 return int(start)
     return None
+
+
+def _has_remapped_root(path: str) -> bool:
+    """The parent namespace must not see the Sysbox container's root as its own root."""
+    with open(path) as mappings:
+        return any(start == "0" and int(parent) != 0 for start, parent, _ in (line.split() for line in mappings))
 
 
 def _keyring_filter_program(machine: str) -> bytes:
@@ -369,6 +378,71 @@ class _BatchJail:
         return json.loads(message)
 
 
+@dataclasses.dataclass(frozen=True)
+class ShellResult:
+    output: str
+    returncode: int
+    timed_out: bool
+    cpu_limit_message: str | None = None
+
+
+class _ShellJail:
+    """A separate episode jail for interactive tools; its PID namespace owns every background process."""
+
+    def __init__(self, sandbox: "BubblewrapSandbox", workdir: str):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_jail_reaper.held())
+            with sandbox._filter_fd() as filter_fd:
+                proc = subprocess.Popen(
+                    _with_filter_fd(sandbox._shell_jail_command(workdir), filter_fd),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    # Don't let model commands inherit a connection to the trainer's logs.
+                    stderr=subprocess.DEVNULL,
+                    cwd=workdir,
+                    env=sandbox._child_env(_JAIL_WORKDIR),
+                    start_new_session=True,
+                    pass_fds=(filter_fd,),
+                )
+            stack.callback(proc.stdin.close)
+            stack.callback(proc.stdout.close)
+            stack.callback(sandbox._end_group, proc)
+            self._proc = proc
+            if self._reply(LAUNCH_TIMEOUT_SECONDS) != b"ready\n":
+                raise SandboxInfraError("the Bubblewrap shell supervisor could not start")
+            self._stack = stack.pop_all()
+        self.has_pending_notices = False
+
+    def _reply(self, seconds: float | None) -> bytes:
+        stdout = self._proc.stdout
+        if seconds is not None:
+            # poll takes a signed 32-bit millisecond timeout; pi allows that entire range before launch slack.
+            chunk = min(seconds, 2_147_483)
+            if not readable_within((stdout.fileno(),), chunk) and (
+                seconds == chunk or not readable_within((stdout.fileno(),), seconds - chunk)
+            ):
+                return b""
+        return stdout.readline()
+
+    def exchange(self, wait: float | None, **request) -> dict:
+        try:
+            self._proc.stdin.write(json.dumps(request).encode() + b"\n")
+            self._proc.stdin.flush()
+        except BrokenPipeError:
+            raise SandboxAgentFault("the episode shell jail stopped") from None
+        reply = self._reply(None if wait is None else wait + LAUNCH_TIMEOUT_SECONDS)
+        if not reply:
+            raise SandboxAgentFault("the episode shell jail stopped or did not answer")
+        result = json.loads(reply)
+        if request["op"] == "execute" and "bash_id" in result:
+            self.has_pending_notices = True
+        return result
+
+    def close(self) -> None:
+        with contextlib.suppress(BrokenPipeError):
+            self._stack.close()
+
+
 class BubblewrapSession(LocalSession):
     """A local session whose :meth:`run_batch` runs every stdin in one jail (:class:`_BatchJail`). A run the jail could
     not clean up after ends it, and the next run opens another. Once the host loses a jail, the session's remaining
@@ -378,6 +452,59 @@ class BubblewrapSession(LocalSession):
     def __init__(self, workspace: Workspace, executor: "BubblewrapSandbox"):
         super().__init__(workspace, executor)
         self._batch_lost = False
+        self._shell: _ShellJail | None = None
+
+    def run_shell(
+        self,
+        *,
+        command: str,
+        seconds: float | None,
+        log: str | None = None,
+        max_bytes: int = 0,
+        max_lines: int = 0,
+    ) -> ShellResult:
+        """Run one shell command alongside any jobs still alive in this episode's tool jail."""
+        if log is not None:
+            self.reject_unsafe_path(log)
+        with sandbox_execution_gate.slot() if seconds is not None else contextlib.nullcontext():
+            result = self.shell_exchange(
+                seconds,
+                op="run",
+                command=command,
+                seconds=seconds,
+                log=log,
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+            )
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        return ShellResult(**result)
+
+    def shell_exchange(self, deadline: float | None, **request) -> dict:
+        """Send one request to the episode shell jail, starting it on first use."""
+        self._require_intact()
+        if self._shell is None:
+            self._shell = _ShellJail(self._executor, self.workdir)
+        return self._shell.exchange(deadline, **request)
+
+    def shell_notices(self) -> list[dict]:
+        if self._shell is None or not self._shell.has_pending_notices:
+            return []
+        result = self.shell_exchange(0, op="notices")
+        self._shell.has_pending_notices = result["pending"]
+        return result["rows"]
+
+    def stop_shell(self) -> None:
+        """Stop and reap every process in the tool jail before grading or discarding the workspace."""
+        if self._shell is not None:
+            shell, self._shell = self._shell, None
+            shell.close()
+
+    def close(self) -> None:
+        try:
+            self.stop_shell()
+        finally:
+            super().close()
 
     def run_batch(
         self, code: str, stdins: Iterable[str], *, timeout: float = SANDBOX_DEFAULT_TIMEOUT, language: str = "python"
@@ -470,16 +597,27 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
                 "directory, which only root may do: run the trainer as root, as the training containers do, or use "
                 "the 'local' or 'remote' sandbox backend."
             )
-        ids = tuple(_subordinate_id(path) for path in _SUBORDINATE_ID_FILES)
+        self._sysbox = env_flag("HALO_BWRAP_SYSBOX", default=False)
         self._unshare_path = shutil.which("unshare")
-        if None in ids or not (self._unshare_path and shutil.which("newuidmap") and shutil.which("newgidmap")):
-            raise RuntimeError(
-                "bubblewrap sandbox runs the jail's root as a subordinate uid and gid of root, so a jailed program "
-                "owns no host file and its process count is bounded. It needs util-linux `unshare`, the uidmap "
-                "package (newuidmap, newgidmap) and a range of at least two ids for root in /etc/subuid and "
-                "/etc/subgid, which the training image ships. Otherwise use the 'local' or 'remote' sandbox backend."
-            )
-        self.program_owner = Owner(*ids)
+        if self._sysbox:
+            if not all(_has_remapped_root(path) for path in ("/proc/self/uid_map", "/proc/self/gid_map")):
+                raise RuntimeError("HALO_BWRAP_SYSBOX requires a container with remapped root uid and gid")
+            if not self._unshare_path:
+                raise RuntimeError(
+                    "bubblewrap sandbox (HALO_BWRAP_SYSBOX=1) requires util-linux `unshare` on PATH. "
+                    "Otherwise use the 'local' or 'remote' sandbox backend."
+                )
+            self.program_owner = Owner(0, 0)
+        else:
+            ids = tuple(_subordinate_id(path) for path in _SUBORDINATE_ID_FILES)
+            if None in ids or not (self._unshare_path and shutil.which("newuidmap") and shutil.which("newgidmap")):
+                raise RuntimeError(
+                    "bubblewrap sandbox runs the jail's root as a subordinate uid and gid of root, so a jailed program "
+                    "owns no host file and its process count is bounded. It needs util-linux `unshare`, the uidmap "
+                    "package (newuidmap, newgidmap) and a range of at least two ids for root in /etc/subuid and "
+                    "/etc/subgid, which the training image ships. Otherwise use the 'local' or 'remote' sandbox backend."
+                )
+            self.program_owner = Owner(*ids)
         self._verify_can_sandbox()
 
     @property
@@ -602,10 +740,11 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
     def _reap_adopted(self, leader: int) -> None:
         _jail_reaper.reap(leader)
 
-    def _wrap_command(self, argv: list[str], workdir: str) -> list[str]:
+    def _wrap_command(self, argv: list[str], workdir: str, *, tmp_bytes: int | None = None) -> list[str]:
         # The program gets its own session inside the jail, so a `kill(0, ...)` it sends reaches neither bwrap nor the
         # init, as on `local`.
         return self._jail_prefix() + [
+            *(["--size", str(tmp_bytes)] if tmp_bytes is not None else []),
             "--tmpfs",
             "/tmp",
             "--bind",
@@ -618,10 +757,23 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
             *argv,
         ]
 
+    def _shell_jail_command(self, workdir: str) -> list[str]:
+        limits = self.limits.for_run(require_language("bash"), SANDBOX_DEFAULT_TIMEOUT)
+        # The supervisor applies the CPU limit to each command, not to its own lifetime.
+        cpu_seconds = env_positive_int("HALO_SANDBOX_SHELL_CPU_SECONDS", SHELL_FOREGROUND_MAX_MINUTES * 60)
+        shell = self._wrap_command(
+            [PYTHON_INTERPRETER, "-I", "-S", "-c", _SHELL_SOURCE, str(cpu_seconds)],
+            workdir,
+            tmp_bytes=2 * LOCAL_FSIZE_LIMIT,
+        )
+        return self._limit_wrap(shell, dataclasses.replace(limits, cpu_seconds=None))
+
     def _batch_jail_command(self, dirs: "_BatchDirs") -> list[str]:
         """A jail whose init is :mod:`jail_supervisor`. Its root and ``/dev`` are read-only, so every place a run can
         write is a host directory :class:`_BatchJail` empties between runs, or an IPC table the init clears."""
-        return self._jail_prefix(mapped_ids=_BATCH_PROGRAM_ID + 1, kept_capabilities=_BATCH_INIT_CAPABILITIES) + [
+        return self._jail_prefix(
+            mapped_ids=_BATCH_PROGRAM_ID + 1, kept_capabilities=_BATCH_INIT_CAPABILITIES, as_pid_1=True
+        ) + [
             "--bind",
             dirs.shm,
             "/dev/shm",
@@ -648,23 +800,45 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
             _SUPERVISOR_SOURCE,
         ]
 
-    def _jail_prefix(self, *, mapped_ids: int = 1, kept_capabilities: tuple[str, ...] = ()) -> list[str]:
+    def _jail_prefix(
+        self,
+        *,
+        mapped_ids: int = 1,
+        kept_capabilities: tuple[str, ...] = (),
+        as_pid_1: bool = False,
+    ) -> list[str]:
         """The namespaces, identity, read-only system and ``/proc`` and ``/dev`` every jail shares, up to its writable
         mounts: ``mapped_ids`` uids and gids from :attr:`program_owner` on, the jail's root the first. Not
         --new-session, which takes the init out of the run's process group, where the group kill reaches it and
-        _reap_adopted finds it."""
-        uid, gid = self.program_owner
-        wrapper: list[str] = [
-            self._unshare_path,
-            "--user",
-            f"--map-users=0:{uid}:{mapped_ids}",
-            f"--map-groups=0:{gid}:{mapped_ids}",
-            "--setuid",
-            "0",
-            "--setgid",
-            "0",
-            "--",
-            self.bwrap_path,
+        _reap_adopted finds it.
+
+        When ``HALO_BWRAP_SYSBOX=1``, Sysbox's ``sysbox-fs`` hides ``/proc/sys`` from nested user namespaces and
+        refuses ``bwrap --proc /proc``; instead ``unshare --pid --fork --mount-proc`` creates the PID namespace and
+        fresh ``/proc`` as sandbox root, and ``bwrap`` bind-mounts that ``/proc`` read-only."""
+        if self._sysbox:
+            wrapper: list[str] = [
+                self._unshare_path,
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--",
+                self.bwrap_path,
+            ]
+        else:
+            uid, gid = self.program_owner
+            wrapper = [
+                self._unshare_path,
+                "--user",
+                f"--map-users=0:{uid}:{mapped_ids}",
+                f"--map-groups=0:{gid}:{mapped_ids}",
+                "--setuid",
+                "0",
+                "--setgid",
+                "0",
+                "--",
+                self.bwrap_path,
+            ]
+        wrapper += [
             # Kill the jail if the thread that launched it dies; a batch jail's init also ends at its socket's close.
             "--die-with-parent",
             "--cap-drop",  # no program keeps a capability in its namespace: it cannot remount a
@@ -674,8 +848,9 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
         ]
         for capability in kept_capabilities:
             wrapper += ["--cap-add", capability]
+        if not self._sysbox or as_pid_1:
+            wrapper.append("--unshare-pid")
         wrapper += [
-            "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
             "--unshare-cgroup",
@@ -684,4 +859,5 @@ class BubblewrapSandbox(LocalSubprocessSandbox):
             wrapper.append("--unshare-net")
         for path in (*_DEFAULT_RO_BINDS, *self.extra_ro_binds):
             wrapper += ["--ro-bind-try", path, path]
-        return wrapper + ["--proc", "/proc", "--dev", "/dev"]
+        proc_mount = ["--ro-bind", "/proc", "/proc"] if self._sysbox else ["--proc", "/proc"]
+        return wrapper + proc_mount + ["--dev", "/dev"]

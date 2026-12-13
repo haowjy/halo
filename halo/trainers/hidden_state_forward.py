@@ -21,18 +21,26 @@ def _takes_pixel_values(module: torch.nn.Module) -> bool:
     return "pixel_values" in inspect.signature(module.forward).parameters
 
 
-def reject_backbone_without_image_inputs(model: torch.nn.Module, *, flag: str) -> None:
+def reject_backbone_without_image_inputs(
+    model: torch.nn.Module, *, flag: str | None = None, remedy: str | None = None
+) -> None:
     """Refuse a model whose forward takes images its :func:`hidden_state_backbone` does not: that forward builds the
     image features into the text model's inputs itself, so a path entering the backbone would drop every image. Reads
-    signatures only, so every rank reaches the same verdict. ``flag`` is the config field that turns the path off."""
+    signatures only, so every rank reaches the same verdict. ``flag`` names the config field that turns the path off;
+    ``remedy`` overrides the way-out message when a caller has no boolean toggle."""
+    if remedy is None:
+        if flag is None:
+            raise ValueError("reject_backbone_without_image_inputs requires either flag or remedy")
+        remedy = (
+            f"Set {flag}: false, or load the text model alone for a text-only run (text_only_model: true)."
+        )
     base = base_transformers_model(model)
     backbone = hidden_state_backbone(base)
     if _takes_pixel_values(base) and not _takes_pixel_values(backbone):
         raise ValueError(
             f"{type(base).__name__} builds its image features into the inputs of its text model "
             f"{type(backbone).__name__}, which takes no pixel_values, and the hidden-state path enters that text "
-            f"model directly, so it would drop every image. Set {flag}: false, or load the "
-            f"text model alone for a text-only run (text_only_model: true)."
+            f"model directly, so it would drop every image. {remedy}"
         )
 
 

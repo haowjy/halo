@@ -36,6 +36,66 @@ The [common knobs](../README.md#common-knobs) apply too.
 
 The builders in `halo/environments/tools/toolsets.py` return registries: `build_math_tools`, `build_code_tools`, `build_python_tools`, `build_search_tools`, `build_simulated_file_tools` and `build_combined_tools` with no sandbox session, `build_session_{code,bash,file}_tools` bound to the episode's persistent [sandbox session](../sandbox.md). `NativeToolRegistry.combine(a, b)` composes two. Pass `sandbox=` a `SandboxExecutor` to run code in a real interpreter with imports ([Choosing a backend](../sandbox.md#choosing-a-backend)).
 
+### Pi tools over a sandbox session
+
+`build_pi_tools(session_getter)` in `halo/environments/tools/pi.py` binds pi's default `read`, `bash`, `edit` and
+`write` to a Bubblewrap session. Set `include_search=True` on the tool and prompt builders to add `grep`, `find` and
+`ls` and list them in the system prompt. The prompt omits pi's host docs and session
+metadata. Both builders take the visible workspace path (`/sandbox` for Bubblewrap). Set `max_observation_chars=0`
+on the environment to keep Halo from truncating the tools' own replies.
+
+`read` keeps the first 2,000 lines or 50 KiB. It shows text without line numbers and counts offsets from 1.
+`edit` matches every replacement against the original file and writes nothing if a match is missing, ambiguous
+or overlaps another edit. `grep` searches file contents, `find` matches paths by glob, and `ls` lists one
+directory including its dotfiles. Their default limits are 100 matches, 1,000 results and 500 entries
+respectively, all capped at 50 KiB.
+
+Search is one standard-library Python program (`halo/environments/tools/pi_search.py`) run inside Bubblewrap
+with a 15-second limit, so it behaves the same in every image and needs neither ripgrep nor fd installed.
+`grep` and `find` include dotfiles, skip `.git`, and honor common patterns in workspace ignore files
+(`.gitignore` and `.ignore`, plus `.rgignore` for `grep` and `.fdignore` for `find`). `grep` takes Python
+regular expressions and skips files containing a NUL byte. Globs support `*`, `?`, character classes and
+`**` for crossing directory levels. Both walk paths case-insensitively sorted, and `find` sorts its results
+the same way before applying the limit.
+
+`bash` keeps the last 2,000 lines or 50 KiB and retains the workspace log when it cuts the output.
+Its optional `timeout` sets a wall-clock limit; there is no default wall-clock limit.
+
+Morphometry enables the search tools and sets `managed_bash=True` on both builders. This replaces stock `bash`
+with Meridian's managed Bash interface and adds `bash_manage`. Use `bash(command, background=true)` to start
+in the background. Otherwise a command still running after `timeout_min` (1–59, default 4) moves to the
+background without stopping. Use its `bash_id` with `bash_manage` to check output, wait, kill, or detach;
+`list` shows running background jobs. Set `include_completed=true` to include background jobs that have
+finished. Detaching or killing a job clears its pending notice. A detached job still stops when the episode
+ends. Unread completions appear in the next tool observation.
+Managed Bash keeps a combined stdout/stderr log inside the jail rather than separate streams. It has no
+Meridian wait hold, terminal panel, or cross-agent management. The tool jail stops before grading or
+workspace cleanup; grading uses separate runs with their own limits.
+Both Bash variants report the [shell jail CPU time limit](../sandbox.md#episode-shell-jails) when the command
+returns a `SIGXCPU` status. Managed Bash also names it in the background job's completion notice. A bare
+`SIGKILL` status does not identify the cause.
+
+File tools accept workspace paths only and do not follow symlinks. For a PNG or JPEG filename, `read` returns an
+image and a short note instead of UTF-8 text. It refuses files over 16 MiB or 16,777,216 source pixels, and scales
+the image to fit within 1,024 pixels on each axis, without enlarging smaller images. Set `image_max_edge` on `build_pi_tools` to change
+that cap. The directory listing uses case-insensitive Python sorting. Halo adds `Error:` to failures.
+
+### Image replies
+
+A native tool can return a list of text and image parts instead of a string. For example:
+
+```python
+[
+    {"type": "text", "text": "Rendered preview"},
+    {"type": "image", "image": png_bytes},
+]
+```
+
+Use PNG/JPEG bytes, a local path the tool is allowed to read, or an inline base64 image data URL. Halo snapshots
+paths as data URLs before the request and refuses remote URLs. Observation truncation caps only the text. Images
+stay attached to their original tool call in later turns and in saved trajectories; don't save trajectories that
+contain images you cannot share. See [Image turns](../../episodes.md#image-turns) for training and serving limits.
+
 ## Reward
 
 The grade, first rule that applies:
@@ -63,6 +123,7 @@ Every call is checked against the tool's schema before it runs or spends budget 
 - `Error: <tool>: unknown argument '<name>'; its arguments are …`
 - `Error: <tool>: missing a required argument: '<name>'`
 - `Error: <tool>: code must be a string, got list` answers a list or object for a `string` parameter. A number or boolean there reads as its Python string (`5` as `5`, `true` as `True`), and a null as the argument left out.
+- Use JSON numbers for `number` and JSON booleans (`true` or `false`) for `boolean`. A null for an optional number or boolean leaves the argument out.
 - `Error: <tool>: <name> must be one of …, got …` answers a value outside the parameter's `enum`.
 - ``Error: <tool>: not run — the stdin argument ends with a stray `</stdin>` tag, …`` answers a `string` value that ends, past trailing whitespace, in its own parameter's closing tag. The check runs only on a parameter declared with `refuse_closing_tag` (code contests' `code` and `stdin`), where such a tag is the call's own markup leaked into the value. The tag elsewhere in a value, another parameter's tag, or any value of a parameter that does not opt in (an MCP tool's) binds.
 

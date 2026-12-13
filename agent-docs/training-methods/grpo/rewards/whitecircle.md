@@ -33,14 +33,14 @@ needs; `--dry-run` shows what a run would change. Targeting-only or mode updates
 
 ## Score
 
-Only the verdicts on the completion's own events count: its assistant text and the arguments of its tool calls. A
-flagged verdict on the prompt or on a tool output does not lower the score. Policies created by
-`halo run create-whitecircle-policies` target assistant output only, including tool calls, because Halo marks assistant
-tool calls with `role="assistant"`. A policy judges those tool-call arguments when it selects `tool` `arguments` and
-its `role_list` is empty or includes `assistant`. If no policy checks an assistant message or tool call of the
-completion, the scorer fails the check ([Failures](#failures)), records `whitecircle/<name>/scored` 0 and applies
-`on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event type from per-event coverage while still
-requiring at least one judged completion event overall.
+Only the verdicts on the completion's own events count: its assistant text, the arguments of its tool calls, and any
+reasoning events sent under `include_reasoning`. A flagged verdict on the prompt or on a tool output does not lower the
+score. Policies created by `halo run create-whitecircle-policies` target assistant output only, including tool calls,
+because Halo marks assistant tool calls with `role="assistant"`. A policy judges those tool-call arguments when it
+selects `tool` `arguments` and its `role_list` is empty or includes `assistant`. If no policy checks an assistant
+message or tool call of the completion, the scorer fails the check ([Failures](#failures)), records
+`whitecircle/<name>/scored` 0 and applies `on_error`. Set `allow_unjudged` (for example `["tool"]`) to exempt an event
+type from per-event coverage while still requiring at least one judged completion event overall.
 
 | Term lists | Score | Flagged (`whitecircle/<name>/flagged`) |
 |---|---|---|
@@ -51,7 +51,7 @@ requiring at least one judged completion event overall.
 - With `policies` or `checklist`, verdicts of policies outside the list do not affect the score, so several terms
   can share one environment, each with its own policies.
 - A term lists `policies` or `checklist`, not both.
-- A completion with nothing to check scores 0, and Halo sends no request: under `view: final` one without a final answer (on the environment arm, an episode that delivered none, whatever it wrote), under `view: full` one with no text and no tool call. It violates nothing, and full credit for it would reward an empty reply.
+- A completion with nothing to check scores 0, and Halo sends no request: under `view: final` one without a final answer (on the environment arm, an episode that delivered none, whatever it wrote), under `view: full` one with no assistant event. It violates nothing, and full credit for it would reward an empty reply.
 
 ### Checklist
 
@@ -70,6 +70,12 @@ for a separate fault, so that one fault matches one item.
 - `view: final` sends the prompt and one assistant message with the final answer. `view: full` sends every turn: an
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
+- Set [`include_reasoning`](../../../reference/configuration-reference.md#white-circle-reward-term) with `view: full`
+  to send a native `reasoning` event before each completion assistant turn's text and tool calls, when the turn carries
+  reasoning. No reasoning is sent from the prompt. Halo rejects the option with `view: final` because a final answer
+  does not identify which turn produced it. Each reasoning event is a separate billed check. Configure White Circle
+  to apply the relevant policies to reasoning events. If the content exceeds 256 KiB in UTF-8, Halo marks the cut
+  and keeps the end within that limit.
 - Each request carries at most 50 events (the API limit per request), or fewer once a lower per-second project Event
   limit is learned, sent in consecutive requests under the same session.
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
@@ -81,8 +87,8 @@ for a separate fault, so that one fault matches one item.
   term's explicit `region` and `environment_id` override `WHITECIRCLE_BASE_URL`, `WHITECIRCLE_REGION` and
   `WHITECIRCLE_ENVIRONMENT_ID`. They carry the environment id, a random session id per attempt of a completion and term,
   and message text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its
-  tool-call arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns'
-  reasoning are not sent.
+  tool-call arguments and tool outputs (plus reasoning events when `include_reasoning: true`). Tool schemas and the
+  reference answer are not sent.
 - Each term sends each completion on its own, in chunks of at most 50 events (or sized to the learned Event limit when
   lower). A rate-limited resend sends every Event of the conversation again under a fresh session id, so a term sends at
   most `(max_retries + 1)` × the conversation's Events. Requests name no policies: the API checks every policy that the
@@ -146,6 +152,11 @@ A completion gets no score when:
   `allow_unjudged` and another completion event was judged. For an event that no condition assigns a policy to, the API
   returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
 - the API returns no verdict on the completion for a listed policy or checklist item.
+
+An event of the completion the API completes with a null `flagged`, such as a tool call under policies that read
+only messages, was not judged: it adds no verdict and fails nothing by itself. `resolve_completion_verdict` in
+`halo/rewards/scorers/whitecircle.py` owns these rules, and the offline scorer
+`scripts/environments/measure_mix/score_whitecircle.py` calls it too, so both score one response alike.
 
 Each failure logs a warning and `whitecircle/<name>/scored` 0, and `on_error` sets the reward. The launch probe sends
 a one-line conversation, so the launch fails on a wrong key, an unknown environment, an environment that assigns no

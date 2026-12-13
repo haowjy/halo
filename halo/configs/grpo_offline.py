@@ -57,6 +57,14 @@ class OfflineGRPOConfig(
     # Not a key: the trainer writes pipeline parallelism's fixed row length here, and the attribute's presence is how a
     # config declares rows to the EP capacity gate.
     max_length: int | None = field(default=None, init=False)
+    assistant_only_loss: bool = field(
+        default=False,
+        metadata={"help": "Apply the objective only to assistant turns; tools and users remain visible."},
+    )
+    assistant_message_template: str | None = field(
+        default=None,
+        metadata={"help": "Rendered assistant-turn prefix, required with assistant_only_loss."},
+    )
     kl_beta: float = field(
         default=0.0, metadata={"help": "Coefficient of the KL penalty to the reference policy; 0 = no KL term."}
     )
@@ -118,6 +126,10 @@ class OfflineGRPOConfig(
     def _validate_fields(self) -> None:
         super()._validate_fields()
         owner = type(self).__name__
+        if self.assistant_only_loss and not self.assistant_message_template:
+            raise ValueError("assistant_only_loss requires assistant_message_template, the rendered assistant prefix.")
+        if not self.assistant_only_loss and self.assistant_message_template is not None:
+            raise ValueError("assistant_message_template is only used with assistant_only_loss.")
         # The ``float | str`` union bypasses the Literal gate: a misspelled sentinel fails only in ``datasets.map``.
         emphasis = self.best_completion_emphasis
         if isinstance(emphasis, str):

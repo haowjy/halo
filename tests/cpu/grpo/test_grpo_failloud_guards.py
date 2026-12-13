@@ -188,6 +188,7 @@ def test_reward_std_of_a_single_rollout_is_finite():
 
 def _offline_args(**overrides):
     args = types.SimpleNamespace(
+        assistant_only_loss=OfflineGRPOConfig.assistant_only_loss,
         max_prompt_length=64,
         max_completion_length=64,
         advantage_method="z_norm",

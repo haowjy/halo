@@ -77,6 +77,23 @@ with `<|call|>` and, stopped on neither, hallucinates the result (the gpt-oss re
 whose terminator is no eos, on a tool environment whose checkpoint's generation config omits it and with no such
 entry, is refused at trainer construction. An unknown name raises there too.
 
+## Image turns
+
+[Native tool replies](environments/protocols/native-tool-use.md#image-replies) can attach PNG/JPEG images. The next
+assistant turn and every later turn whose observation retains that result see its image. Dataset prompts still take
+the text path.
+
+Use the composite checkpoint and the same chat template and processor geometry on the trainer and vLLM. Set
+`--chat-template-content-format openai` so the server preserves the parts of the tool message. Image rows require
+`train_on_sampled_tokens: true`, `use_chunked_grpo_logprobs: true` and a frozen vision tower. Use DP or EP; image
+rows refuse TP, ETP, CP, packed microbatches and `isr_engine_reference`.
+
+The processor expands the image tokens. The trainer checks those prompt IDs against the IDs captured from vLLM
+and fails the batch on a mismatch. The vision tokens condition the policy but carry no loss. Policy and reference
+scoring use the composite backbone and project only the completion positions through the chunked head. Set
+`max_train_row_tokens` with room for expanded images: a later row pays for each image still in its prompt. Prompts
+that exceed this cap are dropped whole, not cut through an image.
+
 ## Unproductive turns
 
 A turn is unproductive when it is:

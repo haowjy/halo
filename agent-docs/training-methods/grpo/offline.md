@@ -2,7 +2,7 @@
 
 Offline GRPO trains on pre-collected, off-policy data: several completions per prompt, each with a pre-computed reward. Trainer `OfflineGRPOTrainer`, script `scripts/training/grpo/offline.py`, config `OfflineGRPOConfig` ([field reference](../../reference/configuration-reference.md#offlinegrpoconfig)).
 
-- **Models:** decoder-only. An encoder-decoder model is refused at construction. Image groups train on a multimodal checkpoint ([Images](#images)).
+- **Models:** decoder-only. An encoder-decoder model is refused at construction. Prompt image groups train on a multimodal checkpoint ([Images](#images)); [embedded completion image parts](#image-rows) also train on a compatible Qwen composite.
 - **Parallelism:** EP, TP, EP+TP, EP+ETP, pure ETP (`ep_size=1`), CP, EP+CP, PP, PP+EP and PP+ETP.
 - **CP:** full fine-tuning only. PEFT and native expert LoRA are rejected under CP, even at `kl_beta: 0`.
 - **PP:** full fine-tuning with both `max_prompt_length` and `max_completion_length` set; rows pad to the two caps' sum. `use_chunked_grpo_logprobs`, `compute_metrics` and PEFT are refused ([Trainer support](../../parallelism/pipeline-parallelism.md#trainer-support)).
@@ -35,7 +35,7 @@ Three conversational columns. A group is one **row**: put every completion of a 
 
 A multimodal checkpoint with image data runs as an image run, resolved as for SMPO: image parts inside `prompt`, or an `images` / `image` column (`images_field` names another), whose entries fill the prompt's `{"type": "image"}` parts in order.
 
-- Images belong in the prompt, which every completion of the group shares; an image part in a completion raises.
+- Images belong in the prompt, which every completion of the group shares; an image part in a completion raises under `is_vlm=True` (see [Image rows](#image-rows) for completion-side tool-result images).
 - The map expands each group's prompt once through the processor and stores the expanded ids, so `max_prompt_length` counts the image tokens. A group over it is dropped, not cut, since a cut would split the placeholders; the log reports the kept count, and a split left empty raises on every rank. A lower `max_pixels` lowers the count. The image processor's settings key the map's cache, so a changed `max_pixels` or `min_pixels` maps the split again.
 - The map stores each image as the SFT map does ([Dataset Formats → SFT-VLM](../../data/dataset-formats.md#sft-vlm)): its source file where the row gives one, a lossless copy of the pixels otherwise. The collator, the forward and the reference therefore read the same pixels.
 - The collator runs the processor again beside the pixels and raises if the ids differ from the stored ones. The per-token types (`mm_token_type_ids`, `token_type_ids`) are padded over the completion, which is how Gemma 4's vision block and Qwen3-VL's positions read them.
@@ -44,6 +44,44 @@ A multimodal checkpoint with image data runs as an image run, resolved as for SM
 - Set `generate_eval_examples: false`: the generation prompts are text-only, so the default `true` is refused.
 - Refused: CP, PP, a prefix LM (PaliGemma, whose `token_type_ids` of 0 mark the bidirectional prefix: the collator fills the completion with 0, so each completion token would see its own target), the template columns (`tools_field`, `reasoning_effort_field`), a preprocessed `pixel_values` column, which the map would skip, and a backbone whose forward takes no `pixel_values` under `use_chunked_grpo_logprobs`.
 - The run-start [reference](#reference-model) keys each row on a hash of its images too, so two groups with the same tokens and other images never share a score.
+
+### File-task trajectories
+
+Export the recorded training rollouts from the morphometry, science tasks or measure mix eval scripts through
+`scripts/environments/measure_mix/export_offline_grpo.py`. Keep held-out episodes out of the input.
+
+```bash
+python -m scripts.environments.measure_mix.export_offline_grpo \
+    <scratch>/rollouts.jsonl --output <scratch>/offline-grpo.jsonl --drop-degenerate
+```
+
+Pass `--include_thinking` (or `--save_reasoning`) to the file-task eval when recording training rollouts to keep the assistant's
+reasoning in the JSONL. The exporter keeps that reasoning, image parts and tool schemas, and groups samples by task
+and recorded reasoning effort. Use `--drop-images` to skip episodes with images, or `--bucket-by-modality` to group text
+and image rows separately and put shorter conversations first. Length is estimated from text, not the image payload.
+To blend a judge score into the exact reward, pass `--wc-scores` with one JSONL object per episode, including skipped
+episodes. Each object holds `score`; either add `task_id` and `sample_idx` to every object or list scores in input order.
+`--wc-weight` is the judge's share of the blended reward. `--wc-passing-only` leaves failed episodes at their exact reward.
+
+### Image rows
+
+Keep image blocks inside `completions`, including in tool replies (and optionally `prompt`), with no standalone image column. The training script switches to
+completion-image processing when any completion carries an image, or when assistant-only loss is requested and the prompt has embedded images. Pixel bounds apply to the processor used to build and export these rows. Use a Qwen3.5 or Qwen3.6 composite checkpoint, PEFT LoRA on text
+attention, `assistant_only_loss: true`, and `use_chunked_grpo_logprobs: true`. Set both
+`per_device_train_batch_size` and `per_device_eval_batch_size` to 1 and turn off `generate_eval_examples`, whose
+generation callback takes text only. From Python, pass the tokenizer as `processing_class` and the composite's
+processor as `image_processor`, with the original message lists rather than rendered strings.
+
+The processor expands image tokens before Halo builds the loss mask, and must return `pixel_values`,
+`image_grid_thw` and `mm_token_type_ids`, as the Qwen3.5 and Qwen3.6 processors do; online image turns read
+the same fields (`halo/trainers/grpo/image_inputs.py`). Image and tool tokens remain visible to
+attention but contribute no loss. The policy and its adapter-disabled KL reference both see the image pixels;
+the vision tower and projector stay frozen. An image group over either token cap raises instead of truncating an
+image grid. Use local or embedded images; the training processor does not fetch URLs.
+
+Image rows support data and expert parallelism. Halo refuses CP, PP, TP, expert TP, non-chunked scoring and batches
+larger than one row per rank. With a mixed dataset, adjacent rows are dealt across data-parallel ranks, so export
+buckets keep similar rows in the same round without requiring every rank to have an image.
 
 ## Configuration
 
@@ -65,6 +103,15 @@ Per token the default `policy_gradient_formulation: prob_weighted` trains `-(π�
 
 - The shipped recipes run `learning_rate: 5.0e-06`, the top of the SFT full-FT band; a wider batch helps ([sizing](../sft.md#learning-rate-and-global-batch-size)).
 - Both length knobs truncate, except that an image run drops a group whose prompt is over `max_prompt_length` ([Images](#images)). The tokenizer's window is pinned only when both are bounded. A completion cut at its cap gets no EOS, so it is never taught to stop there.
+
+### Assistant-only loss
+
+For a tool-use completion, set `assistant_only_loss: true` and point `assistant_message_template` at the prefix
+the template writes before each assistant turn. The loss, KL, sign metrics and supervised token counts skip
+tool replies, user turns and turn headers. The model still attends to those tokens. CP and PP refuse this mode.
+
+The Qwen3.6 measure-mix recipe is
+`examples/grpo/offline/qwen3_5/offline-grpo-qwen3.6-35b-a3b-measure-mix-lora-ep4.yaml`.
 
 ### Advantages
 

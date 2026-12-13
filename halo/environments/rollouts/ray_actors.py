@@ -50,6 +50,7 @@ _SANDBOX_ENV_NAMES = (
     "HALO_SANDBOX_URL",
     "HALO_SANDBOX_REPL",
     "HALO_SANDBOX_MAX_CONCURRENCY",
+    "HALO_SANDBOX_SHELL_CPU_SECONDS",
 )
 # Ray's plasma socket lives under the temp dir and AF_UNIX paths cap at ~107 bytes: a deep TMPDIR crashes ray.init.
 _MAX_RAY_TEMP_DIR_LEN = 40

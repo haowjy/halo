@@ -11,13 +11,17 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_chat_template, warn_if_reply_misses_generation_prompt
-from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
+from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import render_prompt_completions
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.data.render_columns import alias_images_column, render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns, reject_preprocessed_pixel_columns
+from halo.data.vlm_detection import (
+    dataset_declares_images_across_ranks,
+    reject_image_columns,
+    reject_preprocessed_pixel_columns,
+)
+from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -31,6 +35,7 @@ from halo.entrypoints.model_setup import (
     load_export_processor,
     load_model_and_tokenizer,
     load_policy_model,
+    load_vlm_processor,
     log_model_info,
 )
 from halo.entrypoints.script import (
@@ -49,28 +54,20 @@ from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.runtime.collectives import barrier
+from halo.trainers.grpo.offline.group_rows import render_offline_grpo_row
+from halo.trainers.grpo.offline.image_rows import (
+    has_offline_completion_images_across_ranks,
+    has_offline_images_across_ranks,
+)
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
     reject_image_batches_cut_per_row,
+    reject_offline_image_options,
     reject_offline_vlm_parallelism,
+    reject_parallel_assistant_only_loss,
     reject_unsupported_reference_input,
 )
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
-
-
-def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
-    reject_image_content(row["prompt"], "offline GRPO field 'prompt'")
-    for completion in row["completions"]:
-        reject_image_content(completion, "offline GRPO field 'completions'")
-    template_kwargs = chat_template_kwargs(
-        row, interleaved_thinking=False, tools_field=tools_field, reasoning_effort_field=reasoning_effort_field
-    )
-    row["prompt"], row["completions"] = render_prompt_completions(
-        partial(render_chat_template, tokenizer, **template_kwargs),
-        row["prompt"],
-        [("completions", completion) for completion in row["completions"]],
-    )
-    return row
 
 
 def _load_kl_reference(
@@ -147,26 +144,40 @@ def main():
         parallelism_config,
         conversation_field=args.conversation_field,
     )
-    ds = alias_images_column(ds, args.images_field, str(args.dataset))
-    # Decided before the model load, which needs the processor for an image run, so its refusals below raise before
-    # any weight is read.
-    is_vlm = resolve_preference_vlm_run(
-        args, model_config, ds, text_only_model=args.text_only_model, method="Offline GRPO"
+    with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+        ds = alias_images_column(ds, args.images_field, str(args.dataset))
+    embedded_images = (
+        has_offline_images_across_ranks
+        if offline_grpo_config.assistant_only_loss
+        else has_offline_completion_images_across_ranks
     )
-    if is_vlm:
-        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
-            reject_preprocessed_pixel_columns(ds, "Offline GRPO")
-        reject_offline_vlm_parallelism(parallelism_config)
-        # The trainer's image row map templates the prompt with no template column, and the generation prompts are
-        # rendered as text.
-        reject_unsupported_args(
-            "Offline GRPO on image data",
-            generate_eval_examples=args.generate_eval_examples,
-            **template_column_kwargs(args),
-        )
+    image_run = not dataset_declares_images_across_ranks(ds) and embedded_images(ds)
+    if image_run:
+        is_vlm = False
+        reject_offline_image_options(offline_grpo_config, parallelism_config, peft=model_config.use_peft)
+        if args.text_only_model or args.generate_eval_examples:
+            raise ValueError("Offline GRPO image rows require text_only_model=false and generate_eval_examples=false.")
     else:
-        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
-            reject_image_columns(ds, "Offline GRPO")
+        # Decided before the model load, which needs the processor for an image run, so its refusals below raise before
+        # any weight is read.
+        is_vlm = resolve_preference_vlm_run(
+            args, model_config, ds, text_only_model=args.text_only_model, method="Offline GRPO"
+        )
+        if is_vlm:
+            with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+                reject_preprocessed_pixel_columns(ds, "Offline GRPO")
+            reject_offline_vlm_parallelism(parallelism_config)
+            # The trainer's image row map templates the prompt with no template column, and the generation prompts are
+            # rendered as text.
+            reject_unsupported_args(
+                "Offline GRPO on image data",
+                generate_eval_examples=args.generate_eval_examples,
+                **template_column_kwargs(args),
+            )
+        else:
+            with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+                reject_image_columns(ds, "Offline GRPO")
+    reject_parallel_assistant_only_loss(offline_grpo_config.assistant_only_loss, parallelism_config)
     # The trainer refuses the same splits at construction; checked here, before the model load.
     reject_unsupported_reference_input(
         ds["train"],
@@ -211,7 +222,13 @@ def main():
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer) if is_vlm else tokenizer
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+    if image_run:
+        # The trainer checks the tower after PEFT installation, including any adapter it added.
+        export_processor = install_resolved_tokenizer(load_vlm_processor(model_config), tokenizer)
+        apply_image_pixel_bounds(export_processor, args.min_pixels, args.max_pixels)
+    else:
+        apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
+        export_processor = None if is_vlm else load_export_processor(model_config, args, tokenizer)
 
     ref_model = _load_kl_reference(
         args,
@@ -233,7 +250,7 @@ def main():
     # An image run's rows reach the trainer untemplated: its map renders them through the processor.
     ds_processed = (
         ds
-        if is_vlm
+        if is_vlm or image_run
         else coordinated_map(
             ds,
             partial(render_offline_grpo_row, tokenizer=tokenizer, **template_column_kwargs(args)),
@@ -262,12 +279,13 @@ def main():
     train_dataset = ds_processed["train"]
     eval_dataset = ds_processed["test"]
 
-    log_script_dataset_examples(
-        {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset},
-        tokenizer,
-        args,
-        offline_grpo_config,
-    )
+    if not image_run:
+        log_script_dataset_examples(
+            {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset},
+            tokenizer,
+            args,
+            offline_grpo_config,
+        )
 
     callbacks = configure_balancing_and_build_callbacks(
         args,
@@ -275,13 +293,11 @@ def main():
         model,
         context,
         generate_callback=GenerateExamplesCallback.from_config(args, offline_grpo_config, generate_dataset, tokenizer),
-        multimodal_rows=is_vlm,
+        multimodal_rows=is_vlm or image_run,
     )
 
     barrier()
 
-    # An image run's processing_class is the processor already, which the export saves.
-    export_processor = None if is_vlm else load_export_processor(model_config, args, tokenizer)
     trainer = OfflineGRPOTrainer(
         model=model,
         args=offline_grpo_config,
@@ -292,6 +308,8 @@ def main():
         ref_model=ref_model,
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,
+        image_processor=export_processor if image_run else None,
+        **template_column_kwargs(args),
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         is_vlm=is_vlm,
     )
@@ -300,7 +318,7 @@ def main():
         trainer,
         context,
         method_name="Offline GRPO",
-        extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"],
+        extra_start_log=[f"modality: {'vlm' if is_vlm or image_run else 'text'}"],
     )
 
 

@@ -26,7 +26,7 @@ from halo.log import configure_cli_logging
 from scripts.environments.eval_arguments import add_eval_args
 
 
-def parse_args() -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Evaluate a model on a registered environment via an OpenAI-compatible endpoint."
     )
@@ -80,8 +80,15 @@ def parse_args() -> argparse.Namespace:
         help=f"Max tokens per generation (default: the training config's under --training_config, else "
         f"{RolloutConfig.max_tokens}; reasoning models need a lot).",
     )
+    p.add_argument(
+        "--include_thinking", action="store_true", help="Keep assistant reasoning in saved trajectory JSONL."
+    )
     p.add_argument("--max_workers", type=int, default=32, help="Concurrent episodes.")
-    return p.parse_args()
+    return p
+
+
+def parse_args() -> argparse.Namespace:
+    return build_parser().parse_args()
 
 
 def main() -> None:

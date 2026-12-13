@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
+from halo.environments.episodes.content import MessageContent, resolve_image_content
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY
 
 TRUNCATION_MARKER = "\n…[truncated {dropped} chars]"
@@ -56,7 +57,7 @@ def truncate_text(text: str, max_chars: int) -> str:
 @dataclass(slots=True)
 class Message:
     role: str  # "user", "assistant", "system", "tool"
-    content: str
+    content: MessageContent
     name: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -81,6 +82,9 @@ class Message:
     # What the environment alone knows of a call, by call id: a scorer's view shows it beside the call.
     call_notes: dict[str, str] | None = None
     empty: bool = False
+
+    def __post_init__(self) -> None:
+        self.content = resolve_image_content(self.content)
 
     def to_dict(self, include_thinking: bool = False) -> dict[str, Any]:
         """``include_thinking`` is opt-in: the training render and a carrying env's engine request; the default keeps
@@ -120,7 +124,7 @@ class Message:
         )
 
     @classmethod
-    def user(cls, content: str) -> "Message":
+    def user(cls, content: MessageContent) -> "Message":
         return cls(role="user", content=content)
 
     @classmethod
@@ -133,7 +137,7 @@ class Message:
         return cls(role="system", content=content)
 
     @classmethod
-    def tool(cls, content: str, tool_call_id: str, name: str) -> "Message":
+    def tool(cls, content: MessageContent, tool_call_id: str, name: str) -> "Message":
         return cls(role="tool", content=content, tool_call_id=tool_call_id, name=name)
 
 
@@ -164,7 +168,10 @@ class Trajectory:
         """How an env states per-episode facts inside the prompt the model already reads."""
         for message in reversed(self.messages):
             if message.role == "user":
-                message.content += text
+                if isinstance(message.content, list):
+                    message.content = [*message.content, {"type": "text", "text": text}]
+                else:
+                    message.content += text
                 return
         raise ValueError("the trajectory has no user message to append to")
 

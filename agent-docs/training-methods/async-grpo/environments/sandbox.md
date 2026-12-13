@@ -101,6 +101,21 @@ The tests of one jail share what a jail per test does not, through which a progr
 - the init: its start time in `/proc/1/stat` gives the jail's age, the sum of the earlier tests' durations, and its context switches in `/proc/1/status` count them;
 - the change times of `/sandbox`, `/tmp` and `/dev/shm`, which record when the host reset them.
 
+### Episode shell jails
+
+Pi tools share one Bubblewrap shell jail per episode. `BubblewrapSession.run_shell` handles stock Bash and search;
+`BubblewrapSession.shell_exchange` also starts, waits for and inspects managed jobs through
+`halo/environments/sandbox/shell_supervisor.py`. Call `BubblewrapSession.stop_shell` before grading the workspace.
+Closing the session also stops the jail and all its jobs.
+
+Interactive waits do not take a grading slot. A `run_shell` call with a finite wall-clock timeout does take a slot.
+The supervisor has no CPU time limit. Each shell command and descendant inherits a per-process CPU time limit.
+Set [`HALO_SANDBOX_SHELL_CPU_SECONDS`](../../../reference/configuration-reference.md#environment-variables) to change it.
+Linux sends `SIGXCPU` at the limit and uses `SIGKILL` one CPU second later if the process continues. A stricter
+inherited hard limit still applies.
+The shell jail's shared `/tmp` is a 128 MiB tmpfs. Completed foreground commands release their captures when they
+return; managed background jobs retain their output until the jail closes.
+
 ### Modal
 
 One flag sends every code execution of an async-GRPO run to Modal:
@@ -453,7 +468,7 @@ Rlimits bound each `local` / `bubblewrap` / `modal` / `baseten` / `daytona` run;
 
 ## Concurrency and sizing
 
-- Every `local` / `bubblewrap` execution takes a slot of a process-global `ExecutionGate` (`sandbox_execution_gate`) before its timeout starts. `HALO_SANDBOX_MAX_CONCURRENCY` sets the slot count (default: the CPUs the process may use, its affinity set capped by any cgroup CPU quota over the process); the rest queue. A batch jail's run holds a slot only while its program runs; the jail waits between runs without one.
+- Every bounded `local` / `bubblewrap` execution takes a slot of a process-global `ExecutionGate` (`sandbox_execution_gate`) before its timeout starts. `HALO_SANDBOX_MAX_CONCURRENCY` sets the slot count (default: the CPUs the process may use, its affinity set capped by any cgroup CPU quota over the process); the rest queue. A batch jail's run holds a slot only while its program runs; the jail waits between runs without one.
 - Oversubscribed cores make a correct solution time out from starvation, and `swe` episodes hit `episode_timeout`.
 - The gate is **per process**, fixed at import: set the variable before the process starts. When several processes share a host, size the slots to **sum** to the core count.
 - Under Ray every environment actor is a process with its own gate, so a host runs up to actors × slots executions at once. Each jail's setup also serializes on the kernel's mount-namespace lock (about 350 jails/s on a B300 host): an execution waits about the jails in flight / 350 s, so keep actors × slots near 100.

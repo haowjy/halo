@@ -312,6 +312,7 @@ class JudgeTerm(ScoredTerm):
     context: str | None = None
     include_reference: bool = True
     include_reasoning: bool = True
+    verbatim_evidence: bool = False
     max_view_chars: int = 60_000
     structured_output: bool = True
     request_timeout: float = 120.0
@@ -339,6 +340,8 @@ class JudgeTerm(ScoredTerm):
         if self.context is not None:
             require_text(owner, context=self.context)
         require_int(owner, ge=1, scale=self.scale, max_tokens=self.max_tokens, max_view_chars=self.max_view_chars)
+        if self.verbatim_evidence and not self.checks:
+            raise ValueError(f"{owner}: verbatim_evidence requires a veto judge with checks")
         if self.checks and differs_from_default(self, "scale"):
             raise ValueError(
                 f"{owner}: scale={self.scale} is the range of a scoring judge's requirements, and a veto judge's "
@@ -351,6 +354,7 @@ class JudgeTerm(ScoredTerm):
             owner,
             include_reference=self.include_reference,
             include_reasoning=self.include_reasoning,
+            verbatim_evidence=self.verbatim_evidence,
             structured_output=self.structured_output,
         )
 
@@ -457,6 +461,7 @@ class WhiteCircleTerm(ScoredTerm):
     environment_id: str
     policies: tuple[str, ...] = ()
     checklist: tuple[str, ...] = ()
+    include_reasoning: bool = False
     allow_unjudged: tuple[WhiteCircleEventType, ...] = ()
     region: WhiteCircleRegion = WhiteCircleRegion.US
     max_retries: int = 4
@@ -467,6 +472,9 @@ class WhiteCircleTerm(ScoredTerm):
         super().__post_init__()
         owner = self.owner
         require_text(owner, environment_id=self.environment_id)
+        require_bool(owner, include_reasoning=self.include_reasoning)
+        if self.include_reasoning and self.view is not View.FULL:
+            raise ValueError(f"{owner}: include_reasoning requires view: full")
         for field in ("policies", "checklist"):
             ids = getattr(self, field)
             if isinstance(ids, str | bytes) or not isinstance(ids, Sequence):

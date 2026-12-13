@@ -1014,5 +1014,31 @@ def test_report_states_the_invalid_count_even_when_none_is(caplog):
     assert "invalid=0" in clean_log and "invalid=1" in lost_log
 
 
+@pytest.mark.parametrize("failure", [_TIMEOUT, _status_error(APIStatusError, 429, "slow down")])
+async def test_failed_generation_still_records_turn_wall_time(monkeypatch, failure):
+    monkeypatch.setattr(eval_runner, "chat_completion", scripted_chat([failure]))
+    (row,) = await collect_results(_tooled_env(), [{"prompt": "q", "context": {}}], object(), rollout=_RETRYING)
+    stats = row["samples"][0]["stats"]
+    assert len(stats["turn_usage"]) == 1 and "wall_s" in stats["turn_usage"][0]
+    assert "cost_usd" not in stats
+
+
+async def test_partial_provider_cost_is_not_an_episode_total(monkeypatch):
+    first = _tool_call_response()
+    payload = first.model_dump()
+    payload["usage"] = {"prompt_tokens": 12, "completion_tokens": 2, "cost": 0.005}
+    first.model_dump = lambda: payload
+    monkeypatch.setattr(eval_runner, "chat_completion", scripted_chat([first, chat_reply("done")]))
+    (row,) = await collect_results(_tooled_env(), [{"prompt": "q", "context": {}}], object(), rollout=_RETRYING)
+    stats = row["samples"][0]["stats"]
+    assert stats["turn_usage"][0]["cost_usd"] == 0.005
+    assert stats["prompt_tokens"] == 12 and "cost_usd" not in stats
+
+
+def test_unreported_usage_is_not_zero():
+    stats = eval_runner._extract_turn_usage({"usage": {"prompt_tokens": 2, "completion_tokens_details": None}}, 1)
+    assert stats == {"wall_s": 1, "prompt_tokens": 2}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

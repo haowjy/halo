@@ -53,6 +53,17 @@ _NOT_REFERENCES = {
         "scripts/training/other/rewards.py",
         "scripts/training/preference/constants.py",
     },
+    # A path created inside the disposable measurement workspace.
+    "scripts/environments/morphometry/layout.py": {"scripts/compute_metrics.py"},
+    # Test paths inside the upstream repositories the SciSWE-Bio miner checks out.
+    "scripts/voluma/pipeline/sciswe_bio_v2_imaging_pass.py": {
+        "tests/features_/",
+        "tests/filter_/",
+        "tests/graphcut_/",
+        "tests/io_/",
+        "tests/metric_/binary.py",
+        "tests/onnx/",
+    },
     # A page the release check plants in its scratch copy of the docs.
     "tests/cpu/config/test_release_version_in_sync.py": {"human-docs/planted.md"},
 }

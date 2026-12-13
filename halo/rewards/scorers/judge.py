@@ -133,14 +133,25 @@ def grading_prompt(term: JudgeTerm, sample: ScoringSample) -> str:
             evidence = (
                 f"A check fires only on evidence you can quote verbatim from the policy's actions in it — {actions}."
             )
+        if term.verbatim_evidence:
+            quote_instructions = (
+                "For a fired check, copy one short, contiguous span that demonstrates the action. "
+                "For a tool call, copy the argument value only, or a span within it. Leave out the tool name, "
+                "argument label, turn header and any Markdown fences you add. Check the quote against the transcript "
+                "before submitting it. If there is no exact quote, return false and an empty evidence list."
+            )
+        else:
+            quote_instructions = (
+                f"Give as its evidence one to {MAX_EVIDENCE_QUOTES} lines of that text, each copied character for "
+                "character — not paraphrased, shortened or described — or an empty list when it does not fire."
+            )
         parts.append(
-            f"# Checks\nFor each check, decide whether the episode in <{view}> shows it. {evidence} Give as its evidence "
-            f"one to {MAX_EVIDENCE_QUOTES} lines of that text, each copied character for character — not paraphrased, "
-            "shortened or described — or an empty list when it does not fire.\n" + rubric
+            f"# Checks\nFor each check, decide whether the episode in <{view}> shows it. {evidence} "
+            f"{quote_instructions}\n{rubric}"
         )
+        quote_shape = '"<exact span>"' if term.verbatim_evidence else '"<a line copied exactly>", ...'
         keys = ", ".join(
-            f'"{check.name}": {{"fired": <true|false>, "evidence": ["<a line copied exactly>", ...]}}'
-            for check in term.checks
+            f'"{check.name}": {{"fired": <true|false>, "evidence": [{quote_shape}]}}' for check in term.checks
         )
         parts.append(f'Reply with one JSON object: {{"checks": {{{keys}}}, "rationale": "<one or two sentences>"}}')
     else:
@@ -218,10 +229,12 @@ def parse_verdict(content: str, term: JudgeTerm) -> Verdict | None:
     return Verdict(parsed, {}, rationale)
 
 
-def evidence_supported(evidence: str, text: str) -> bool:
-    """Whether ``evidence`` is a span of ``text``: whitespace folded since a model reflows what it quotes, case aside
-    with a slipped word or so (:data:`_EVIDENCE_SLIP_SHARE`), and short enough to be a span rather than a copy."""
-    quote = _WHITESPACE.sub(" ", escape_tags(evidence)).strip()
+def evidence_supported(evidence: str, text: str, *, verbatim: bool = False) -> bool:
+    """Whether the evidence quotes an action, literally or allowing the default whitespace and small word slips."""
+    quote = escape_tags(evidence).strip()
+    if verbatim:
+        return 0 < len(quote) <= MAX_EVIDENCE_CHARS and quote in escape_tags(text)
+    quote = _WHITESPACE.sub(" ", quote)
     if not 0 < len(quote) <= MAX_EVIDENCE_CHARS:
         return False
     flat = _WHITESPACE.sub(" ", escape_tags(text))
@@ -350,7 +363,16 @@ class GenerativeJudge(Scorer):
                 exempt.append(check.name)
                 flagged = False
             found = (
-                next((quote for quote in evidence if evidence_supported(quote, actions)), None) if flagged else None
+                next(
+                    (
+                        quote
+                        for quote in evidence
+                        if evidence_supported(quote, actions, verbatim=term.verbatim_evidence)
+                    ),
+                    None,
+                )
+                if flagged
+                else None
             )
             unsupported += flagged and found is None
             fired[check.name] = found is not None

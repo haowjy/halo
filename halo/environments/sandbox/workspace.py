@@ -322,12 +322,28 @@ class Workspace:
 
     def read(self, name: str) -> str | None:
         """The file's text, or ``None`` when ``name`` is missing or is not a regular file."""
-        try:
-            fd = self.open(name, os.O_RDONLY)
-        except (SessionPathError, FileNotFoundError, NotADirectoryError):
+        fd = self._open_read(name)
+        if fd is None:
             return None
         with os.fdopen(fd, encoding="utf-8", errors="replace") as file:
             return file.read()
+
+    def read_bytes(self, name: str, max_bytes: int) -> bytes | None:
+        """Read a regular file without following links; refuse more than max_bytes."""
+        fd = self._open_read(name)
+        if fd is None:
+            return None
+        with os.fdopen(fd, "rb") as file:
+            data = file.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{name!r} exceeds the {max_bytes:,}-byte read limit")
+        return data
+
+    def _open_read(self, name: str) -> int | None:
+        try:
+            return self.open(name, os.O_RDONLY)
+        except (SessionPathError, FileNotFoundError, NotADirectoryError):
+            return None
 
     def files(self) -> list[str]:
         found: list[str] = []

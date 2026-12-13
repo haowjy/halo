@@ -1,0 +1,7 @@
+bfcl-eval @ git+https://github.com/ShishirPatil/gorilla.git@ea13468e4423454d0c213704fb87cf7cb3990433#subdirectory=berkeley-function-call-leaderboard
+# bfcl-eval imports qwen-agent unpinned, and qwen-agent imports soundfile without declaring it.
+qwen-agent==0.0.34
+soundfile==0.14.0
+pyarrow==23.0.1
+pillow==12.2.0
+tesserocr==2.9.1

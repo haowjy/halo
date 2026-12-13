@@ -579,6 +579,7 @@ def main():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
+        image_processor=export_processor,
         peft_config=peft_config,
         ref_model=ref_model,
         callbacks=callbacks,

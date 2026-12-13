@@ -40,6 +40,7 @@ from halo.data.vlm_render import extract_conversation_images
 from halo.entrypoints import data_setup
 from halo.entrypoints.data_setup import resolve_vlm_run
 from halo.entrypoints.model_setup import apply_text_path_padding_side
+from halo.trainers.grpo.offline.group_rows import render_offline_grpo_row
 from tests.common.repo import load_script_module
 
 # Real configs, not stand-ins: the verdict must follow what transformers says about the architecture.
@@ -423,15 +424,14 @@ def test_generative_row_renderer_refuses_an_image_content_part():
 
 @pytest.mark.parametrize("field", ["prompt", "completions"])
 def test_offline_grpo_renderer_refuses_an_image_content_part(field):
-    """``scripts/training/grpo/offline.py`` templates prompt and completions itself."""
-    module = _script_module("grpo/offline.py")
+    """The text-only renderer cannot leave unbacked image placeholders."""
     row = {"prompt": TEXT_TURNS[:1], "completions": [[{"role": "assistant", "content": "a"}]]}
     if field == "prompt":
         row["prompt"] = IMAGE_TURNS[:1]
     else:
         row["completions"] = [[{"role": "assistant", "content": [{"type": "image", "image": "b64"}]}]]
     with pytest.raises(ValueError, match="image content part"):
-        module.render_offline_grpo_row(row, _UnreachableTokenizer(), None, None)
+        render_offline_grpo_row(row, _UnreachableTokenizer(), None, None)
 
 
 def test_classification_renderer_refuses_an_image_content_part():

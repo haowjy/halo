@@ -14,6 +14,7 @@ from halo.data.conversation import has_wire_form_arguments, parse_tool_call_argu
 from halo.data.pipeline.preferences import render_preference_row
 from halo.data.pipeline.text_rows import prepare_generative_row, render_row_conversation
 from halo.entrypoints.reward_scoring import encode_for_scoring
+from halo.trainers.grpo.offline.group_rows import render_offline_grpo_row
 from tests.common.models import QWEN3_0_6B
 from tests.common.repo import REPO_ROOT, load_script_module
 from tests.common.tokenizers import load_cached_tokenizer
@@ -276,9 +277,8 @@ def _tokenize_classification_row(tokenizer, arguments) -> dict:
 
 
 def _render_offline_grpo_row(tokenizer, arguments) -> dict:
-    module = load_script_module("scripts/training/grpo/offline.py", "halo_wire_form_offline_grpo_script")
     row = {"prompt": _conversation(arguments)[:3], "completions": [[FOUND], [LOST]], "tools": json.dumps(TOOLS)}
-    return module.render_offline_grpo_row(row, tokenizer, "tools", None)
+    return render_offline_grpo_row(row, tokenizer, "tools", None)
 
 
 ROW_RENDERERS = {

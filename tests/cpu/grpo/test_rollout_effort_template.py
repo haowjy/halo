@@ -11,9 +11,11 @@ import pytest
 import yaml
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
-from halo.environments.episodes.reasoning_effort import drawable_levels
-from halo.environments.registry import build_environment
-from halo.environments.rollout_config import VALID_REASONING_EFFORTS, verify_template_states_effort
+from halo.environments.rollout_config import (
+    RANDOM_REASONING_EFFORT,
+    VALID_REASONING_EFFORTS,
+    verify_template_states_effort,
+)
 from tests.common.repo import REPO_ROOT
 from tests.common.tokenizers import TemplateTokenizer
 
@@ -82,8 +84,7 @@ _DRAWING_EXAMPLES = sorted(
     path
     for path in (REPO_ROOT / "examples" / "grpo" / "environmental").rglob("*.yaml")
     if isinstance(config := yaml.safe_load(path.read_text()), dict)
-    and (config.get("environment_kwargs") or {}).get("reasoning_effort")
-    and len(drawable_levels(build_environment(config["environment_type"], config["environment_kwargs"]))) > 1
+    and (config.get("environment_kwargs") or {}).get("reasoning_effort") == RANDOM_REASONING_EFFORT
 )
 
 

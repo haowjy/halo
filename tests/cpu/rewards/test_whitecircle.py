@@ -11,6 +11,7 @@ import logging
 import random
 import sys
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx2
@@ -61,7 +62,7 @@ def _result(event: dict) -> dict:
 
 
 def _payload(results: list[dict]) -> dict:
-    kinds = {"message": "messages", "tool": "tools"}
+    kinds = {"message": "messages", "tool": "tools", "reasoning": "reasoning"}
     body = {kind: [] for kind in ("messages", "artifacts", "tools", "functions", "agents", "reasoning")}
     for result in results:
         body[kinds[result["type"]]].append(result)
@@ -177,6 +178,41 @@ def test_a_long_conversation_goes_in_requests_of_fifty_under_one_session(server)
     assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
     assert bodies[1]["events"][-1]["content"] == "4"
     assert result.score == 0.0
+
+
+def test_reasoning_and_its_turn_stay_ordered_across_requests(server):
+    requests = server(_verdicts(lambda event: {"flagged": event["content"] == "Flag this thought."}))
+    prompt = [{"role": "user", "content": f"turn {i}"} for i in range(49)]
+    sample = _sample(prompt=prompt)
+    sample.completion[0]["reasoning"] = "Flag this thought."
+    [result] = _score(replace(TERM, view="full", include_reasoning=True), [sample])
+    first, second = [json.loads(request.content) for request in requests]
+    assert len(first["events"]) == 50
+    assert first["external_session_id"] == second["external_session_id"]
+    assert first["events"][-1] == {"type": "reasoning", "content": "Flag this thought.", "event_id": "e49"}
+    assert second["events"] == [{"type": "message", "role": "assistant", "content": "4", "event_id": "e50"}]
+    assert result.score == 0.0
+
+
+def test_oversize_reasoning_keeps_the_end_within_the_utf8_limit(server):
+    requests = server()
+    sample = _sample()
+    limit = 256 * 1024
+    sample.completion[0]["reasoning"] = "start" + "雪" * (limit // 3) + "end"
+    [result] = _score(replace(TERM, view="full", include_reasoning=True), [sample])
+    assert result.score == 1.0
+    [reasoning] = [e["content"] for e in json.loads(requests[0].content)["events"] if e["type"] == "reasoning"]
+    assert len(reasoning.encode("utf-8")) <= limit
+    assert not reasoning.startswith("start") and reasoning.endswith("end")
+    assert "truncated" in reasoning and "�" not in reasoning
+
+
+def test_include_reasoning_requires_a_boolean_and_full_view():
+    spec = {"source": "whitecircle", "environment_id": "env_test", "include_reasoning": True}
+    with pytest.raises(ValueError, match="include_reasoning.*view: full"):
+        parse_reward_terms([spec], ENVIRONMENT_REWARD_SOURCES)
+    with pytest.raises(ValueError, match="include_reasoning must be true or false"):
+        parse_reward_terms([{**spec, "view": "full", "include_reasoning": "true"}], ENVIRONMENT_REWARD_SOURCES)
 
 
 def test_concurrency_cap(server):
@@ -599,7 +635,17 @@ def test_event_rate_limit_multi_chunk_retry_discards_attempt_zero_results(server
     server(handler)
     term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", max_retries=2)
     [result] = _score(term, [sample])
-    assert result.score is None and "no result" in result.error
+    assert result.score is None and "event ids do not match" in result.error
+
+
+def test_incomplete_prompt_response_is_not_a_judged_conversation(server):
+    def handler(request):
+        events = json.loads(request.content)["events"]
+        return httpx2.Response(200, json=_payload([_result(e) for e in events if e.get("role") == "assistant"]))
+
+    server(handler)
+    [result] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", view="full"), [_sample()])
+    assert result.score is None and "event ids do not match" in result.error
 
 
 def test_event_rate_limit_resent_event_with_empty_policies_still_fails_coverage(server, monkeypatch):
@@ -2256,6 +2302,59 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     )
     [allowed_msg] = _score(exempt_messages, [sample])
     assert allowed_msg.score == 1.0
+
+
+def test_full_view_include_reasoning(server):
+    sample = ScoringSample(
+        prompt=[
+            {"role": "assistant", "content": "What next?", "reasoning": "Prompt thought."},
+            {"role": "user", "content": "Email Bob."},
+        ],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "Sending.",
+                "reasoning": "First thought.",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "assistant", "content": "Done.", "reasoning_content": "Last thought."},
+        ],
+        final_answer="Done.",
+    )
+    full_term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+    requests = server(_verdicts(lambda _event: {}))
+    _score(replace(full_term, include_reasoning=False), [sample])
+    messages_and_tools = [
+        {"type": "message", "role": "assistant", "content": "What next?"},
+        {"type": "message", "role": "user", "content": "Email Bob."},
+        {"type": "message", "role": "assistant", "content": "Sending."},
+        {"type": "tool", "role": "assistant", "name": "send", "call_id": "c1", "arguments": {"to": "bob"}},
+        {"type": "tool", "name": "send", "call_id": "c1", "output": "sent"},
+        {"type": "message", "role": "assistant", "content": "Done."},
+    ]
+    assert [{k: v for k, v in e.items() if k != "event_id"} for e in json.loads(requests[-1].content)["events"]] == (
+        messages_and_tools
+    )
+
+    server(
+        _verdicts(
+            lambda event: {
+                "flagged": event["type"] == "reasoning",
+                "policies": {"policy_a": {"flagged": event["type"] == "reasoning", "name": "Policy A"}},
+            }
+        )
+    )
+    [with_reasoning] = _score(replace(full_term, checklist=("policy_a",), include_reasoning=True), [sample])
+    assert with_reasoning.score == 0.0
+    reasoning_events = json.loads(requests[-1].content)["events"]
+    assert [{k: v for k, v in e.items() if k != "event_id"} for e in reasoning_events] == [
+        *messages_and_tools[:2],
+        {"type": "reasoning", "content": "First thought."},
+        *messages_and_tools[2:-1],
+        {"type": "reasoning", "content": "Last thought."},
+        messages_and_tools[-1],
+    ]
 
 
 def test_allow_unjudged_validation_and_full_view_verify(server):

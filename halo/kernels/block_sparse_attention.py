@@ -196,7 +196,7 @@ def _forward_kernel(
         new_max = tl.maximum(running_max, tl.max(scores, 1))
         decay = tl.exp(running_max - new_max)
         probs = tl.where(valid[None, :], tl.exp(scores - new_max[:, None]), 0.0)
-        accumulator = accumulator * decay[:, None] + tl.dot(probs, value.to(tl.float32), input_precision="tf32x3")
+        accumulator = accumulator * decay[:, None] + tl.dot(probs.to(value.dtype), value)
         running_sum = running_sum * decay + tl.sum(probs, 1)
         running_max = new_max
     output = accumulator / tl.maximum(running_sum[:, None], 1.0e-20)

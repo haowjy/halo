@@ -21,6 +21,7 @@ LOCAL_FSIZE_LIMIT = 64 * 1024 * 1024
 LOCAL_NPROC_LIMIT = 4096
 # RLIMIT_CPU headroom over the wall-clock timeout, so SIGXCPU only fires as the backstop.
 RLIMIT_CPU_SLACK_SECONDS = 1.0
+SHELL_FOREGROUND_MAX_MINUTES = 59
 MIB = 1024 * 1024
 
 
@@ -34,7 +35,7 @@ TAMPERED_WORKDIR_RETURNCODE = 1
 
 @dataclass(frozen=True)
 class Limits:
-    cpu_seconds: int
+    cpu_seconds: int | None
     file_bytes: int
     memory_bytes: int | None
     stack_bytes: int | None

@@ -15,12 +15,13 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
 import torch
 import torch.nn.functional as F
-from peft import PeftConfig
+from peft import PeftConfig, PeftModel
 from torch import nn
 from torch.utils.data import Dataset, IterableDataset
 from transformers import (
@@ -38,6 +39,7 @@ from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
+    COMPLETION_LOSS_MASK_COLUMN,
     REF_PER_TOKEN_LOGPS_COLUMN,
     VISION_INPUTS_KEY,
     OfflineGRPOCPDataCollatorWithPadding,
@@ -69,13 +71,20 @@ from halo.trainers.grpo.objective.offline_loss import (
 )
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
+from halo.trainers.grpo.offline.image_rows import (
+    IMAGE_INPUTS_COLUMN,
+    OfflineGRPOImageCollator,
+    verify_frozen_vision,
+)
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
     reject_encoder_decoder,
     reject_image_batches_cut_per_row,
     reject_offline_cp_options,
+    reject_offline_image_options,
     reject_offline_pp_options,
     reject_offline_vlm_parallelism,
+    reject_parallel_assistant_only_loss,
     reject_unsupported_reference_input,
     require_processor,
     require_tokenizer,
@@ -144,11 +153,21 @@ class OfflineGRPOTrainer(
         parallelism_config: "ParallelismConfig" = None,
         save_sharded_ep: bool = False,
         is_vlm: bool = False,
+        image_processor: ProcessorMixin | None = None,
+        tools_field: str | None = None,
+        reasoning_effort_field: str | None = None,
         **kwargs,
     ):
+        if is_vlm and image_processor is not None:
+            raise ValueError("OfflineGRPOTrainer cannot combine is_vlm=True with image_processor.")
         processor = require_processor(processing_class) if is_vlm else None
         if is_vlm:
             reject_offline_vlm_parallelism(parallelism_config)
+        if image_processor is not None:
+            reject_offline_image_options(
+                args, parallelism_config, peft=peft_config is not None or isinstance(model, PeftModel)
+            )
+        reject_parallel_assistant_only_loss(args.assistant_only_loss, parallelism_config)
         resume_context_given = "resume_checkpoint" in kwargs
         self._init_reference_logps(
             resume_checkpoint=kwargs.pop("resume_checkpoint", None), resume_context_given=resume_context_given
@@ -189,6 +208,8 @@ class OfflineGRPOTrainer(
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
+        if image_processor is not None:
+            verify_frozen_vision(model)
         dist_kwargs = self._init_distributed_config(
             kwargs,
             training_args=args,
@@ -201,6 +222,8 @@ class OfflineGRPOTrainer(
             data_collator = OfflineGRPOCPDataCollatorWithPadding(
                 pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size
             )
+        elif image_processor is not None:
+            data_collator = OfflineGRPOImageCollator(pad_token_id=self.padding_value)
         elif is_vlm:
             data_collator = OfflineGRPOVLMDataCollatorWithPadding(pad_token_id=self.padding_value, processor=processor)
         else:
@@ -219,6 +242,8 @@ class OfflineGRPOTrainer(
             getattr(model, "config", None),
             getattr(model, "generation_config", None),
             is_vlm=is_vlm,
+            image_processor=image_processor,
+            template_columns={"tools_field": tools_field, "reasoning_effort_field": reasoning_effort_field},
         )
 
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
@@ -347,7 +372,9 @@ class OfflineGRPOTrainer(
         """Each row's supervised-token count, as the loss counts it: from the full-row labels every CP rank holds."""
         if self.parallelism_config.is_cp_mode:
             return loss_token_counts_per_row(batch["labels"]).float()
-        return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
+        return batch.get(COMPLETION_LOSS_MASK_COLUMN, batch["completion_attention_mask"]).sum(
+            dim=1, dtype=torch.float32
+        )
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
@@ -371,21 +398,25 @@ class OfflineGRPOTrainer(
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
-        completion_mask = inputs["completion_attention_mask"]
+        completion_mask = inputs.get(COMPLETION_LOSS_MASK_COLUMN, inputs["completion_attention_mask"])
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        # One row per batch: a text row scores as on a text run, so no rank needs to know whether another holds an image.
+        image = inputs.get(IMAGE_INPUTS_COLUMN)
+        scoring = self._scoring_with_image_rows([image]) if image is not None else nullcontext()
+        with scoring:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
-        ref_logps = None
-        if self.beta != 0.0:
-            if self._precompute_reference:
-                ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
-                if ref_logps is None:
-                    raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
-            else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(
-                        reference, input_ids, attention_mask, logits_to_keep, vision_inputs
-                    )
+            ref_logps = None
+            if self.beta != 0.0:
+                if self._precompute_reference:
+                    ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
+                    if ref_logps is None:
+                        raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
+                else:
+                    with torch.no_grad(), self._reference_policy() as reference:
+                        ref_logps = self._get_per_token_logps(
+                            reference, input_ids, attention_mask, logits_to_keep, vision_inputs
+                        )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]

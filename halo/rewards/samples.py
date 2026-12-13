@@ -90,17 +90,26 @@ def system_text(prompt: Sequence[_SampleMessage]) -> str:
     return "\n\n".join(content_text(message.get("content")) for message in prompt if message.get("role") == "system")
 
 
-def scored_messages(sample: ScoringSample, view: View) -> list[_SampleMessage]:
+def scored_messages(sample: ScoringSample, view: View, *, include_reasoning: bool = False) -> list[_SampleMessage]:
     """The prompt plus the whole completion (``full``) or one assistant message holding the final answer (``final``;
-    empty when the episode delivered none, never a fragment), with only the chat wire's keys."""
+    empty when the episode delivered none, never a fragment). Keep only chat wire keys, plus reasoning on full-view
+    completion assistant turns when requested."""
     if view is View.FULL:
         messages = [*sample.prompt, *sample.completion]
     else:
         messages = [*sample.prompt, {"role": "assistant", "content": sample.final_answer or ""}]
     wire = []
-    for message in messages:
+    for index, message in enumerate(messages):
         out = {"role": message.get("role", "?"), "content": message.get("content") or ""}
         out.update({key: message[key] for key in WIRE_KEYS if key not in out and message.get(key)})
+        if (
+            include_reasoning
+            and view is View.FULL
+            and index >= len(sample.prompt)
+            and out["role"] == "assistant"
+            and (reasoning := get_reasoning_text(message))
+        ):
+            out["reasoning"] = reasoning
         wire.append(out)
     return wire
 

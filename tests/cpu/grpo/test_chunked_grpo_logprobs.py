@@ -473,6 +473,16 @@ def test_dense_rows_match_the_padded_batch_on_a_real_attention_stack(attn_implem
     assert torch.count_nonzero(dense[~completion_mask]) == 0
 
 
+def test_text_microbatch_in_image_run_scores_as_text():
+    ids, mask, _, width = _ragged_batch()
+    harness = _RealBackboneHarness("sdpa")
+    with torch.no_grad():
+        expected, _, _ = harness._chunked_logps_impl(harness.model, ids, mask, width, 2, False)
+        with harness._scoring_with_image_rows([None, None]):
+            actual, _, _ = harness._chunked_logps_impl(harness.model, ids, mask, width, 2, False)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_backward_matches_autograd_for_every_input_across_tiles(monkeypatch):
     # Every input's gradient, the head bias's included, must carry 1/temperature and land in the right vocab tile.
     # An upstream gradient that varies per token catches a per-row scale that .sum() would hide.

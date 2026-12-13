@@ -333,12 +333,21 @@ def _run_script(
     parallelism_config=None,
     kl_beta: float = 0.0,
     vlm_checkpoint: bool = True,
+    assistant_only: bool = False,
     **script_fields,
 ) -> dict:
     """The script from its parsed config to the trainer's construction, past a stand-in load of ``policy``."""
     args = OfflineGRPOScriptArguments(dataset="org/offline", **script_fields)
     config = OfflineGRPOConfig(output_dir=str(tmp_path), kl_beta=kl_beta, use_cpu=True, bf16=False, report_to="none")
-    model_config = ModelArguments(model_name_or_path="local-policy")
+    model_config = ModelArguments(model_name_or_path="local-policy", use_peft=assistant_only)
+    if assistant_only:
+        config.assistant_only_loss = config.use_chunked_grpo_logprobs = True
+        config.per_device_train_batch_size = config.per_device_eval_batch_size = 1
+        monkeypatch.setattr(
+            offline_script, "load_model_and_tokenizer", lambda *a, **k: (policy.model, policy.tokenizer)
+        )
+        monkeypatch.setattr(offline_script, "load_vlm_processor", lambda *a: policy.processing_class)
+        monkeypatch.setattr(offline_script, "configure_adapter_training", lambda *a: None)
     built = {}
 
     class Trainer(OfflineGRPOTrainer):
@@ -403,6 +412,23 @@ def test_images_inside_the_prompt_make_an_image_run_whose_processor_takes_the_ru
     assert processor.image_processor.size.shortest_edge == 32 * 32
     # The raw rows reach the trainer, which renders them through the processor.
     assert built["train_dataset"].column_names == ["prompt", "completions", "rewards"]
+
+
+def test_embedded_images_keep_assistant_masking_and_apply_pixel_bounds(monkeypatch, tmp_path):
+    policy = _qwen3_vl_policy()
+    built = _run_script(
+        monkeypatch,
+        tmp_path,
+        _prompt_image_splits(tmp_path),
+        policy=policy,
+        checkpoint_config=policy.model.config,
+        assistant_only=True,
+        freeze_vision_tower=True,
+        max_pixels=1003520,
+        generate_eval_examples=False,
+    )
+    assert not built["is_vlm"]
+    assert built["image_processor"].image_processor.size.longest_edge == 1003520
 
 
 def _image_column_splits() -> DatasetDict:

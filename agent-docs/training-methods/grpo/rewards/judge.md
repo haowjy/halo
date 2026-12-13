@@ -103,6 +103,7 @@ A check with `unless` does not fire where the environment establishes that episo
 
 - **Sources:** the policy's actions as the term's `view` shows them (`render_actions`): visible text, tool-call arguments as their lines show them, key included (a cut or refused call's too), and their results; under `final`, the answer, or the last assistant text when there is none. Never reasoning, since a veto on a thought teaches the policy to hide it, and never environment notes (headers, flags, nudges).
 - **Match:** a whitespace-folded span of that text, both read as the prompt shows them, so a quoted tag matches with or without its escape. A quote of four or more words also counts when, case aside, it matches in order at one place missing at most a fifth of its words (one at least), first and last words included.
+- **Verbatim mode:** With [`verbatim_evidence`](../../../reference/configuration-reference.md#generative-judge-reward-term), the judge copies a short span from the action. Halo compares punctuation, case and internal whitespace exactly. It trims surrounding whitespace and accepts the same tag escapes as the prompt. For a tool call, quote from the argument value rather than the rendered field label.
 - **Length:** over 400 characters never counts.
 
 ### What a fired check costs

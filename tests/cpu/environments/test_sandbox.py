@@ -14,6 +14,7 @@ import pytest
 import requests
 
 from halo import hardware
+from halo.environments.sandbox import bubblewrap as bwrap_mod
 from halo.environments.sandbox.factory import build_sandbox
 from halo.environments.sandbox.languages import require_language
 from halo.environments.sandbox.limits import (
@@ -664,6 +665,41 @@ def test_grading_no_test_cases():
     passed, total, details, *_ = run_solution_against_tests("print(1)", [], sandbox=LocalSubprocessSandbox())
     assert (passed, total) == (0, 0)
     assert "No test cases" in details
+
+
+@pytest.mark.parametrize("parent,expected", [(0, False), (100000, True)])
+def test_sysbox_requires_remapped_root(tmp_path, parent, expected):
+    mapping = tmp_path / "uid_map"
+    mapping.write_text(f"0 {parent} 65536\n")
+    assert bwrap_mod._has_remapped_root(str(mapping)) == expected
+
+
+def test_bubblewrap_sysbox_mode_command_shape(monkeypatch):
+    monkeypatch.setenv("HALO_BWRAP_SYSBOX", "1")
+    monkeypatch.setattr(bwrap_mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        bwrap_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("bwrap", "unshare") else None
+    )
+    monkeypatch.setattr(bwrap_mod.BubblewrapSandbox, "_verify_can_sandbox", lambda self: None)
+
+    monkeypatch.setattr(bwrap_mod, "_has_remapped_root", lambda _: False)
+    with pytest.raises(RuntimeError, match="remapped root"):
+        bwrap_mod.BubblewrapSandbox()
+    monkeypatch.setattr(bwrap_mod, "_has_remapped_root", lambda _: True)
+    sb = bwrap_mod.BubblewrapSandbox()
+    assert sb.program_owner == bwrap_mod.Owner(0, 0)
+
+    oneshot = sb._jail_prefix()
+    assert oneshot[:6] == ["/usr/bin/unshare", "--pid", "--fork", "--mount-proc", "--", "/usr/bin/bwrap"]
+    assert "--user" not in oneshot
+    assert "--unshare-pid" not in oneshot
+    assert "--proc" not in oneshot
+    assert oneshot[-5:] == ["--ro-bind", "/proc", "/proc", "--dev", "/dev"]
+
+    batch = sb._batch_jail_command(bwrap_mod._BatchDirs("/w", "/t", "/s"))
+    assert "--unshare-pid" in batch
+    assert "--as-pid-1" in batch
+    assert "--ro-bind" in batch and "/proc" in batch
 
 
 if __name__ == "__main__":

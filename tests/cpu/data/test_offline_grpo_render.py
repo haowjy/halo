@@ -19,6 +19,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.offline_grpo import REF_PER_TOKEN_LOGPS_COLUMN
 from halo.data.pipeline.text_rows import prepare_generative_row
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.trainers.grpo.offline.group_rows import render_offline_grpo_row
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from tests.common.models import GPT_OSS_20B
 from tests.common.tokenizers import load_cached_tokenizer
@@ -55,7 +56,7 @@ ROW = {
 
 
 def test_offline_grpo_render_survives_strict_template():
-    out = offline_script.render_offline_grpo_row(
+    out = render_offline_grpo_row(
         {**ROW, "completions": [list(c) for c in ROW["completions"]]}, StrictTemplateTokenizer(), None, None
     )
     assert out["prompt"] == "<|user|>What is 2+2?<|end|>"
@@ -72,7 +73,7 @@ class EffortTemplateTokenizer(StrictTemplateTokenizer):
 def test_offline_grpo_render_carries_the_row_level():
     """The prompt states the row's level, and each completion still splits off the prompt rendered at that level."""
     row = {**ROW, "completions": [list(c) for c in ROW["completions"]], "effort": "high"}
-    out = offline_script.render_offline_grpo_row(row, EffortTemplateTokenizer(), None, "effort")
+    out = render_offline_grpo_row(row, EffortTemplateTokenizer(), None, "effort")
     assert out["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
     assert out["completions"] == ["<|assistant|>4<|end|>", "<|assistant|>five<|end|>"]
 
@@ -168,7 +169,7 @@ def test_offline_grpo_rendered_supplied_references_are_refused_by_the_trainer():
     raw = Dataset.from_list([{**ROW, REF_PER_TOKEN_LOGPS_COLUMN: scores}])
     rendered = raw.map(
         partial(
-            offline_script.render_offline_grpo_row,
+            render_offline_grpo_row,
             tokenizer=StrictTemplateTokenizer(),
             tools_field=None,
             reasoning_effort_field=None,
@@ -181,9 +182,7 @@ def test_offline_grpo_rendered_supplied_references_are_refused_by_the_trainer():
 
 def test_offline_grpo_render_no_mid_sequence_bos():
     tok = BosTemplateTokenizer()
-    out = offline_script.render_offline_grpo_row(
-        {**ROW, "completions": [list(c) for c in ROW["completions"]]}, tok, None, None
-    )
+    out = render_offline_grpo_row({**ROW, "completions": [list(c) for c in ROW["completions"]]}, tok, None, None)
     for completion in out["completions"]:
         assert tok.bos_token not in completion, f"mid-sequence BOS in completion: {completion!r}"
         # The prefix-strip invariant: prompt + completion reconstructs the full rendered conversation.

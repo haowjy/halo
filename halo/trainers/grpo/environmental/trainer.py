@@ -1,6 +1,7 @@
 """Async environmental GRPO trainer: multi-turn rollouts from Ray actors over vLLM or SGLang, weights synced
 back over NCCL. No CP (``logits_to_keep`` and global log-prob sums)."""
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -36,6 +37,7 @@ from halo.trainers.grpo.environmental.environmental_rules import (
     reject_vespo_loss,
     reject_whole_trajectory_render_of_rewritten_view,
 )
+from halo.trainers.grpo.environmental.image_rows import IMAGE_ROWS_KEY
 from halo.trainers.grpo.environmental.loss.centered_scoring import ScoreCenteringMixin
 from halo.trainers.grpo.environmental.loss.importance_sampling import ImportanceSamplingMixin
 from halo.trainers.grpo.environmental.loss.loss_forward_weights import LossForwardImportanceMixin
@@ -105,7 +107,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
 ):
     """Its environment is given as ``environment_config`` or ``environment_cls`` + ``environment_kwargs``."""
 
-    # The batches are built text-only: the build assembles a fixed set of text tensors.
+    # Image rows use the chunked backbone, not the shared full-logits image switch.
     _SCORED_BATCHES_CARRY_IMAGES = False
 
     PP_REFUSAL = (
@@ -121,6 +123,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     _tool_call_watch: ToolCallParserWatch | None = None
 
     def __init__(self, *args, **kwargs):
+        self._image_processor = kwargs.pop("image_processor", None)
         self.async_config = kwargs.pop("async_config", None) or AsyncRolloutConfig()
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
         self._log_phase_times = self.async_config.log_phase_times
@@ -354,9 +357,11 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             return self._noop_loss()
         if self._routing_injector is not None and model.training and isinstance(inputs, dict):
             self._arm_loss_forward_replay(inputs)
-        return super().compute_loss(
-            model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
-        )
+        image_rows = inputs.get(IMAGE_ROWS_KEY)
+        with self._scoring_with_image_rows(image_rows) if image_rows is not None else nullcontext():
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "eval" if not self.model.training else "train"

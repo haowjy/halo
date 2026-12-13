@@ -90,6 +90,8 @@ Reward and penalty knobs are magnitudes (≥ 0); a negative value raises. A bare
 - [Code Contests](tasks/code-contests/README.md) grades competitive programming on hidden tests.
 - [SWE](tasks/swe.md) gives an agent a persistent workspace.
 - [QA Benchmarks](tasks/qa-benchmarks.md) covers `qa_search` and `exam_qa`.
+- [Scientific Analysis](tasks/scientific-analysis.md) grades records computed from real volumes and experiments.
+- [Science Exercises](tasks/science-exercises.md) scores file-based lookup and numeric answers.
 
 **Infrastructure and authoring**
 

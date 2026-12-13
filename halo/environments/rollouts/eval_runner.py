@@ -10,6 +10,7 @@ import math
 import os
 import re
 import statistics
+import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
@@ -208,6 +209,27 @@ def resolve_eval_extra_body(env: EnvironmentBase, rollout: RolloutConfig) -> dic
     return body
 
 
+def _extract_turn_usage(raw_payload: dict[str, Any], wall_s: float) -> dict[str, Any]:
+    """Pull token counts and optional provider cost from an OpenAI-compatible completion payload."""
+    usage = raw_payload.get("usage") if isinstance(raw_payload, dict) else None
+    if not isinstance(usage, dict):
+        return {"wall_s": round(wall_s, 3)}
+    entry = {"wall_s": round(wall_s, 3)}
+    for field, key, owner in (
+        ("prompt_tokens", "prompt_tokens", usage),
+        ("completion_tokens", "completion_tokens", usage),
+        ("cached_prompt_tokens", "cached_tokens", usage.get("prompt_tokens_details")),
+        ("reasoning_tokens", "reasoning_tokens", usage.get("completion_tokens_details")),
+    ):
+        value = owner.get(key) if isinstance(owner, dict) else None
+        if type(value) is int:
+            entry[field] = value
+    cost = usage.get("cost")
+    if type(cost) in (int, float) and math.isfinite(cost):
+        entry["cost_usd"] = float(cost)
+    return entry
+
+
 async def _chat_turn(
     client: AsyncOpenAI,
     messages: list[dict[str, Any]],
@@ -215,13 +237,21 @@ async def _chat_turn(
     rollout: RolloutConfig,
     effort: EpisodeEffort,
     extra_body: dict[str, Any],
+    usage_sink: list[dict[str, Any]] | None = None,
 ) -> TurnGeneration:
     """Read back by the training rollout's own parser, a call cut at the cap decoded as the policy wrote it."""
     keywords, nested = _written_body_fields(rollout, effort.level, messages, tools)
-    completion = await chat_completion(
-        client, **keywords, timeout=rollout.request_timeout, extra_body={**nested, **extra_body}
-    )
-    gen = turn_from_chat_completion(completion.model_dump(), rollout)
+    t_turn = time.monotonic()
+    payload = {}
+    try:
+        completion = await chat_completion(
+            client, **keywords, timeout=rollout.request_timeout, extra_body={**nested, **extra_body}
+        )
+        payload = completion.model_dump()
+    finally:
+        if usage_sink is not None:
+            usage_sink.append(_extract_turn_usage(payload, time.monotonic() - t_turn))
+    gen = turn_from_chat_completion(payload, rollout)
     return await with_cut_call_as_written(gen, rollout, partial(_detokenize, client, rollout), "eval episode")
 
 
@@ -232,12 +262,15 @@ async def _request_turn(
     messages: list[dict[str, Any]],
     rollout: RolloutConfig,
     effort: EpisodeEffort,
+    usage_sink: list[dict[str, Any]] | None = None,
 ) -> TurnGeneration:
     """The tools are read per turn, after the reset: an MCP environment learns its tools only when the first reset
     connects to the server."""
     try:
         return await generate_turn(
-            partial(_chat_turn, client, messages, env.get_tools_schema() or None, rollout, effort, extra_body),
+            partial(
+                _chat_turn, client, messages, env.get_tools_schema() or None, rollout, effort, extra_body, usage_sink
+            ),
             rollout,
             retry_on=(APIStatusError,),
             giveup=_is_terminal_for_eval,
@@ -271,6 +304,8 @@ async def run_episode(
     next of ``seeds`` as its ``seed`` where given. A generation lost past the retries closes the episode on what it
     earned, stamped :data:`_DRIVER_FAULT_KEY` unless the request itself caused it."""
     context, effort = _bind_eval_effort(env, prompt, context, rollout)
+    t_ep = time.monotonic()
+    turn_usages: list[dict[str, Any]] = []
 
     async def request_turn(
         messages: list[dict[str, Any]], turn: RolloutConfig, turn_effort: EpisodeEffort
@@ -278,7 +313,7 @@ async def run_episode(
         # One seed per request: engines key their noise on seed and position, so a seed shared by an episode's turns
         # would repeat noise wherever two turns sample the same positions.
         body = extra_body if seeds is None else {**extra_body, "seed": next(seeds)}
-        return await _request_turn(client, env, body, messages, turn, turn_effort)
+        return await _request_turn(client, env, body, messages, turn, turn_effort, turn_usages)
 
     played = await play_episode(
         env,
@@ -290,6 +325,7 @@ async def run_episode(
         log_prefix="eval episode",
         keep_lost=lambda exc: True,
     )
+    ep_wall_s = round(time.monotonic() - t_ep, 3)
     traj, lost = played.trajectory, played.lost_turn
     # A request the episode's own length broke (the served context, ``request_timeout`` on every client retry)
     # is graded on what it earned; any other failure is the driver's, and the sample carries no verdict.
@@ -299,13 +335,22 @@ async def run_episode(
     if lost is not None and not request_fault:
         # Stamped after the close: the environment drops the private info keys when it finalizes.
         traj.info[_DRIVER_FAULT_KEY] = describe_exception(lost)
-    traj.info[EVAL_STATS_KEY] = {
+    eval_stats: dict[str, Any] = {
         "generations": len(played.turns),
         "tool_calls": traj.info.get(TOTAL_TOOL_CALLS_KEY, 0),
         "completion_tokens": played.generated,
         "length_capped": any(turn.finish_reason == FINISH_REASON_LENGTH for turn in played.turns),
         "empty_turns": traj.info.get(EMPTY_TURNS_KEY, 0),
+        "wall_s": ep_wall_s,
     }
+    if turn_usages:
+        eval_stats["llm_wall_s"] = round(sum(u.get("wall_s", 0.0) for u in turn_usages), 3)
+        for field in ("prompt_tokens", "cached_prompt_tokens", "reasoning_tokens", "cost_usd"):
+            if all(field in turn for turn in turn_usages):
+                total = sum(turn[field] for turn in turn_usages)
+                eval_stats[field] = round(total, 6) if field == "cost_usd" else total
+        eval_stats["turn_usage"] = turn_usages
+    traj.info[EVAL_STATS_KEY] = eval_stats
     return traj
 
 
@@ -373,7 +418,13 @@ async def collect_results(
         try:
             async with semaphore:
                 traj = await run_episode(
-                    env, task, example["context"], client, rollout=rollout, extra_body=extra_body, seeds=seeds
+                    env,
+                    task,
+                    example["context"],
+                    client,
+                    rollout=rollout,
+                    extra_body=extra_body,
+                    seeds=seeds,
                 )
             rec = _sample_record(env, traj, success_threshold)
             if collect_trajectories:
