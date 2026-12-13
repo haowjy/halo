@@ -104,7 +104,7 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/haowjy/halo-medical-agent-trajectories"
 builds_on:
