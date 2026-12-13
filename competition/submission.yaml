@@ -23,7 +23,7 @@ run:
   config: "examples/grpo/offline/qwen4/offline-grpo-qwen4-35b-a3b-candidate15-lora-ep2.yaml"
   gpus: 2
   hardware: "B200"
-  minutes: 36
+  minutes: 80
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -113,6 +113,24 @@ builds_on:
   - "https://huggingface.co/datasets/futurehouse/lab-bench (eval only)"
   - "https://huggingface.co/datasets/MMMU/MMMU (eval only)"
   - "https://arxiv.org/pdf/2512.13607 (Nemotron-Cascade analysis)"
+  - "https://doi.org/10.6084/m9.figshare.7257179.v1 (X-ray microtomography of trabecular bone (91 species); training and eval scans)"
+  - "https://doi.org/10.5281/zenodo.3909552 (MicroCT Data of Mice for Osteoarthritis Biomarkers (HASI); training and eval scans)"
+  - "https://doi.org/10.5281/zenodo.23260323 (BMP2 rat calvarial defect micro-CT (MediStream); training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.5525413.v1 (MicroCT of mouse tibiae (oim & wild-type, 21 scans); training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.13228274.v1 (Mouse femur ovariectomized & sham (14 scans); training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.13297955.v1 (Mouse lumbar spine micro-CT (19 scans); training and eval scans)"
+  - "https://doi.org/10.5061/dryad.4j0zpc8qq (Deep learning 2D bone micro-CT segmentation; training and eval scans)"
+  - "https://doi.org/10.5061/dryad.b2rbnzsq4 (Cortical, trabecular & medullary pore micro-CT (otter/mammal); training and eval scans)"
+  - "https://doi.org/10.1002/cyto.a.23863 (BBBC039v1: U2OS cell nuclei in chemical screen; training and eval scans)"
+  - "https://doi.org/10.1038/nmeth.2083 (BBBC013v1: FKHR-GFP & DNA U2OS channels; training and eval scans)"
+  - "https://doi.org/10.1038/s41540-020-00152-8 (BBBC050v2: mouse embryonic cell nuclei; training and eval scans)"
+  - "https://doi.org/10.1038/s41467-022-30695-9 (Medical Segmentation Decathlon Task04 Hippocampus; training and eval scans)"
+  - "https://doi.org/10.5281/zenodo.21506548 (Raw OD600 growth kinetics, Prestwick library screen; training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.9393293.v4 (PRISM Repurposing 19Q4 secondary screen; training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.8329937.v1 (RefGene ALL Raw Cqs (500 ng); training and eval scans)"
+  - "https://doi.org/10.6084/m9.figshare.14643528.v1 (FCS files for FR-FCM-Z3HK PhenoSOM demo; training and eval scans)"
+  - "https://bonej.org (BoneJ; its trabecular thickness method is reimplemented in thickness.py)"
+  - "https://huggingface.co/odeveloper/meld (MELD; scored the prompt paraphrasing pass)"
 writeup: "https://huggingface.co/spaces/haowjy/halo-medical-agent-writeup"
 artifacts:
   - "competition/artifacts/summary.json"
@@ -126,7 +144,7 @@ agents:
   - {name: "Meridian reviewers", model: "gpt-6.3-astra"}
   - {name: "Meridian reviewers", model: "gemini-4-neon"}
   - {name: "Meridian reviewers", model: "claude-opus-5-5"}
-notes: "Winning model is the Round 2 LoRA: exact rank-64, alpha-128 (124.04 MiB / 130.1 MB, 380 tensors, base_model_name_or_path=Qwen/Qwen4-35B-A3B) combining Round 1 (r=32, 121 steps, 323 groups / 965 episodes) and Round 2 (r=32, 148 steps, 415 VRAM-safe groups / 1,179 episodes). Unified Parquet dataset release is 79.10 MiB (82.9 MB) across 12 Parquet files (plus ~992 MiB crop library archive for full offline eval reproducibility). Three controlled ablations (Round 3 r=96, Round 3b r=96 with real-repo scientific debugging, and Anchor-Protected TIES + WiSE-FT + SVD r=64 merge) were evaluated and not promoted; full results are in the writeup. W&B runs: https://wandb.ai/immpanda/halo-medical-agent (r1-train-c15b3-v2, r2-train-c15b3, r3-train-hard, r3b-train-pos-sciswe)."
+notes: "Winning model is the Round 2 LoRA: exact rank-64, alpha-128 (124.04 MiB / 130.1 MB, 380 tensors, base_model_name_or_path=Qwen/Qwen4-35B-A3B) combining Round 1 (r=32, 121 steps, 323 groups / 965 episodes) and Round 2 (r=32, 148 steps, 415 VRAM-safe groups / 1,179 episodes). Unified Parquet dataset release is 79.10 MiB (82.9 MB) across 12 Parquet files (plus ~992 MiB crop library archive for full offline eval reproducibility). Three controlled ablations (Round 3 r=96, Round 3b r=96 with real-repo scientific debugging, and Anchor-Protected TIES + WiSE-FT + SVD r=64 merge) were evaluated and not promoted; full results are in the writeup. W&B runs: https://wandb.ai/immpanda/halo-medical-agent (r1-train-c15b3-v2, r2-train-c15b3, r3-train-hard, r3b-train-pos-sciswe). Run time: run.command trains both rounds; W&B logs 32.8 min (Round 1) and 32.4 min (Round 2) of training on 2x B200, and the 80 minutes adds model loading, the Round 1 merge and the adapter composition (estimated, not timed end to end). It does not fit the 30-minute rerun budget. To score a model without training, run the eval in SUBMISSION.md on the published adapter: about 35 min per model for the 309 tasks on 1x B200, plus starting the vLLM server."
 limitations: "1) whole_bone_stephens (20 eval tasks with 30-60+ micro-CT slices) remains 0/20 on both Base and Round 2. 2) refuse (66 scan-QC tasks) dropped -4.55 pp (36.36% to 31.82%, 5W/8L binary success@1 flips) in Round 2 due to opposing hidden test suites on paraphrased-identical write vs refuse prompts (Nemotron-Cascade section 4.1.1 iii). 3) cohort_ovx (18 tasks) dipped -5.56 pp (94.44% to 88.89%, 17/18 to 16/18). 4) LAB-Bench FigQA dipped -0.55 pp at 12,288-token budget (72.38% to 71.82%) and -2.21 pp at 4,096-token budget (69.06% to 66.85%), and LAB-Bench LitQA2 dipped -1.01 pp at 4,096-token budget (18.59% to 17.59%). 5) At 12,288-token budget, 42 Base and 61 Round 2 public items hit the token cap with no parsed answer. 6) candidate15b3 Modal eval ran 1 repeat per side (309 tasks x 1, repeats: 1); public benchmarks ran greedy temp=0.0."
 extra:
   model: "Qwen/Qwen4-35B-A3B"

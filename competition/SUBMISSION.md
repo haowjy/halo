@@ -28,7 +28,7 @@ Training, both rounds and the composed adapter, from the released rollout groups
 bash scripts/voluma/reproduce_train.sh
 ```
 
-Takes 36 minutes on 2× B200 for Round 2.
+About 80 minutes on 2× B200: W&B logs 32.8 and 32.4 minutes of training for the two rounds, and the rest is model loading, the Round 1 merge and composing the adapter. This doesn't fit the 30-minute rerun; to score a model without training, use the eval below.
 
 Agentic eval on the 309 held-out tasks: merge the adapter, serve it on 1× B200 in the `halo:vllm-0.32.0-1.3.1` image, then run the evaluator against it.
 
@@ -48,7 +48,7 @@ For the baseline, serve `Qwen/Qwen4-35B-A3B` with the files of its `tokenizer-co
 
 ## Builds on
 
-Halo 1.3.1, `Qwen/Qwen4-35B-A3B`, `futurehouse/lab-bench` for eval only, `MMMU/MMMU` for eval only, Nemotron-Cascade (`arXiv:2512.13607`).
+Halo 1.3.1, `Qwen/Qwen4-35B-A3B`, `futurehouse/lab-bench` for eval only, `MMMU/MMMU` for eval only, Nemotron-Cascade (`arXiv:2512.13607`), the 16 public source datasets credited on the [dataset card](https://huggingface.co/datasets/haowjy/halo-medical-agent-dataset), BoneJ (its thickness method, reimplemented in `thickness.py`) and MELD (scored the prompt paraphrasing).
 
 ## Limits
 
