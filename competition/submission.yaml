@@ -91,7 +91,7 @@ finetune:
   recipe: "recipes/writing_assistant/grpo-inkling2-mini-stage2-2xh200.yaml"
   command: "STAGE=2 bash scripts/writing_assistant/reproduce_train.sh"
   dataset: "https://huggingface.co/datasets/haowjy/writing-assistant-halo-dataset"
-  dataset_code: "https://github.com/haowjy/writing-assistant"
+  dataset_code: "https://github.com/haowjy/writing-assistant/tree/bench-v0"
   generated_with:
     - "Nebius Token Factory: moonshotai/Kimi-K3.1-Pro"
     - "Nebius Token Factory: deepseek-ai/DeepSeek-V4-Pro-0813"
@@ -136,7 +136,10 @@ builds_on:
 writeup: "https://huggingface.co/spaces/haowjy/writing-assistant-halo-writeup"
 artifacts: []
 agents:
-  - {name: "Antigravity / Meridian", model: "Gemini 4 Neon, Claude Opus, Grok 4.6"}
+  - {name: "Claude Code", model: "Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.2"}
+  - {name: "Codex", model: "GPT-6.2 Sol, GPT-5.6 Luna, GPT-6.1 Terra, GPT-6.2 Astra, GPT-6.3 Astra"}
+  - {name: "Antigravity", model: "Gemini 4 Neon, Gemini 4 Hydrogen"}
+  - {name: "Pi", model: "Grok 4.6"}
 notes: >-
   Two-stage env-GRPO: Stage 1 ran 15 steps (360 episodes) on 1x H200 and harvested 79 mid-story
   world snapshots; Stage 2 resumed from Stage 1 checkpoint-15 and ran 6 long-context steps on
