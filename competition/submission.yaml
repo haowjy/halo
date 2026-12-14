@@ -102,7 +102,7 @@ finetune:
     - "OpenRouter: google/gemma-4-31b-it"
   eval_command: "bash scripts/writing_assistant/reproduce_eval.sh"
   eval_data: "https://huggingface.co/datasets/haowjy/writing-assistant-halo-dataset"
-  post: ""          # TBD: X post URL once Jimmy posts X-POST-DRAFT.md
+  post: "https://x.com/haowjy/status/2132351382615097818"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -125,7 +125,7 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/haowjy/writing-assistant-halo-trajectories"
 builds_on:
