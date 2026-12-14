@@ -13,6 +13,7 @@ partner_tracks:
   - openrouter
   - white-circle
   - firecrawl
+  - lovable
 
 title: "A co-writing environment for long-running fiction, and a LoRA with regret"
 description: >-
@@ -119,6 +120,8 @@ partner:
     (broke_frame, addressed_to_grader) during Stage 1/2 env-GRPO and dev41 evals.
     Firecrawl (135 cached /v2/scrape fetches alongside 276 Tavily searches): offline cached web
     research grounding synthetic worldbuilding without copying copyrighted fiction.
+    Lovable (Lovable credits): built and hosts the world explorer for the dev41 episodes,
+    https://halo-fiction-worlds.lovable.app (source: https://github.com/haowjy/halo-fiction-worlds).
   url: "https://huggingface.co/spaces/haowjy/writing-assistant-halo-writeup"
   video: ""
 
