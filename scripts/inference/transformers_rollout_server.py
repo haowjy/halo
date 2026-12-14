@@ -6,6 +6,7 @@ import argparse
 import gc
 import json
 import logging
+import os
 import re
 import time
 from collections import Counter, defaultdict, deque
@@ -298,6 +299,31 @@ class _DecodeState:
         return self.budget - len(self.generated)
 
 
+_LOOP_BREAKER_ENABLED = os.environ.get("ROLLOUT_LOOP_BREAKER", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _has_tail_loop(tokens: list[int]) -> bool:
+    """Detect genuine stuck repetition loops at the tail of generated tokens.
+
+    Checked every 64 tokens. Fires only when an exact token block of length p in [1, 256]
+    repeats consecutively at the tail at least max(4, ceil(512 / p)) times: >= 512 repeated
+    tokens, so a short run of identical blank table rows or JSON objects in a file write is not
+    cut, while a real stuck loop (which runs to the cap) is still caught early.
+    """
+    n = len(tokens)
+    if n < 64 or (n & 63) != 0:
+        return False
+    max_p = min(256, n // 4)
+    for p in range(1, max_p + 1):
+        reps = max(4, (512 + p - 1) // p)
+        if n < p * reps:
+            continue
+        block = tokens[n - p : n]
+        if all(tokens[n - k * p : n - (k - 1) * p] == block for k in range(2, reps + 1)):
+            return True
+    return False
+
+
 class _DecodeBatch:
     def __init__(self, states: list[_DecodeState], device: torch.device, pad: int):
         self.states: list[_DecodeState | None] = list(states)
@@ -357,7 +383,10 @@ class _DecodeBatch:
             generated += 1
             state.generated.append(token)
             stopped = token in state.stops
-            if stopped or not state.remaining:
+            looped = _LOOP_BREAKER_ENABLED and not stopped and _has_tail_loop(state.generated)
+            if looped:
+                logger.warning("Loop breaker triggered after %d generated tokens; ending generation.", len(state.generated))
+            if stopped or looped or not state.remaining:
                 state.row.result.set_result(state.sampler.finish(state.generated, "stop" if stopped else "length"))
                 self.states[i] = None
                 completed += 1

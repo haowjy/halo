@@ -1051,6 +1051,7 @@ async def _run_episode(
     bound_ctx, effort = _bind_eval_effort(env, row["prompt"], ctx, rollout)
     turn_observations: list[list[dict[str, Any]]] = []
     turns_usage: list[dict[str, Any]] = []
+    calls_log: list[dict[str, Any]] = []
     seed_iter = (resolve_request_seed(ep_seed, row_idx, repeat_idx, req_i) for req_i in itertools.count())
 
     async def _request_turn(
@@ -1062,6 +1063,7 @@ async def _run_episode(
         turn_observations.append(list(messages))
         extra_body = {"seed": next(seed_iter)}
         attempt_usage: dict[str, Any] = {}
+        attempt_call: dict[str, Any] = {}
 
         async def _chat_turn_once() -> TurnGeneration:
             keywords, nested = _written_body_fields(turn, turn_effort.level, messages, tools or None)
@@ -1078,6 +1080,29 @@ async def _run_episode(
             gen = await with_cut_call_as_written(gen, turn, partial(_detokenize, client, turn), "eval episode")
             attempt_usage.clear()
             attempt_usage.update(_extract_turn_usage(data, finish_reason=gen.finish_reason, wall_s=wall_s))
+            msg = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+            # Attach trailing tool results from the previous call if present in messages
+            prev_tool_results = []
+            for m in reversed(messages):
+                if m.get("role") == "tool":
+                    prev_tool_results.append({
+                        "tool_call_id": m.get("tool_call_id"),
+                        "name": m.get("name"),
+                        "content": m.get("content"),
+                    })
+                else:
+                    break
+            prev_tool_results.reverse()
+            attempt_call.clear()
+            attempt_call.update({
+                "call_idx": len(calls_log),
+                "reasoning": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                "content": msg.get("content") or "",
+                "tool_calls": msg.get("tool_calls") or [],
+                "prev_tool_results": prev_tool_results,
+                "finish_reason": gen.finish_reason,
+                "usage": dict(attempt_usage),
+            })
             return gen
 
         try:
@@ -1093,6 +1118,8 @@ async def _run_episode(
             raise
         if attempt_usage:
             turns_usage.append(attempt_usage)
+        if attempt_call:
+            calls_log.append(attempt_call)
         return gen
 
     played = await play_episode(
@@ -1197,6 +1224,7 @@ async def _run_episode(
         "changed_files": changed_files,
         "turns_log": snapshot.get("turns_log") or [],
         "turns_usage": turns_usage,
+        "calls_log": calls_log,
         "total_prompt_tokens": sum(t["prompt_tokens"] for t in turns_usage),
         "total_completion_tokens": sum(t["completion_tokens"] for t in turns_usage),
         "total_reasoning_tokens": sum(t["reasoning_tokens"] for t in turns_usage),
@@ -1279,6 +1307,9 @@ def _build_env_and_rollout(args: argparse.Namespace) -> tuple[_EvalWritingAssist
             args.max_episode_tokens if args.max_episode_tokens is not None else rollout.max_episode_tokens
         ),
         temperature=args.temperature if args.temperature is not None else rollout.temperature,
+        request_timeout=(
+            args.request_timeout if args.request_timeout is not None else rollout.request_timeout
+        ),
     )
     efforts_by_level(
         env,
@@ -2902,6 +2933,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Sampling temperature (defaults to training config or 0.7).",
+    )
+    p_run.add_argument(
+        "--request-timeout",
+        type=float,
+        default=None,
+        help="Per-request HTTP timeout in seconds (defaults to training config or 180s).",
     )
     p_run.add_argument(
         "--reasoning-effort",
